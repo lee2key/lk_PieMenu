@@ -1,0 +1,1012 @@
+#ifndef UNICODE
+#define UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <dwmapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <cmath>
+#include <cwctype>
+#include <cstdio>
+
+using std::wstring;
+constexpr double PI = 3.141592653589793;
+constexpr UINT TRAY = WM_APP + 1, OPEN_SETTINGS = WM_APP + 2, RUN_ACTION = WM_APP + 3;
+constexpr ULONG_PTR INPUT_TAG = 0x5049454D;
+constexpr int MOUSE_BACK = 0x201, MOUSE_FORWARD = 0x202;
+constexpr double PREVIEW_ZOOM=.55;
+constexpr int UI_CORNER_RADIUS=4;
+bool IsMouseTrigger(int trigger) { return trigger==MOUSE_BACK||trigger==MOUSE_FORWARD; }
+bool ValidTrigger(int trigger) { return (trigger>0&&trigger<=0x1ff)||IsMouseTrigger(trigger); }
+struct Action { wstring label; int kind = 0; wstring value; }; // 0: empty, 1: shortcut, 2: text, 3: launch
+struct Profile { wstring name, exe, title; bool excluded = false; Action actions[8]; };
+struct Settings {
+    int delay = 150, radius = 170, dead = 36, font = 14, trigger = 0x29;
+    COLORREF bg = RGB(29,32,39), fg = RGB(237,239,244), accent = RGB(69,111,220);
+    std::vector<Profile> profiles;
+} config;
+HINSTANCE instance;
+HWND mainWindow, overlay, profilesBox, nameEdit, exeEdit, titleEdit, excludedBox;
+HWND labelEdit, kindBox, valueEdit, delayEdit, radiusEdit, deadEdit, fontEdit, autoBox, preview;
+HWND triggerButton;
+HWND itemHint1,itemHint2;
+bool recording = false;
+bool tapShift = false;
+int captureRelease = -1;
+HFONT uiFont;
+HBRUSH darkBrush;
+HBRUSH panelBrush,fieldBrush,dropdownBrush;
+constexpr COLORREF UI_ROOT=RGB(46,46,46), UI_PANEL=RGB(59,59,59), UI_FIELD=RGB(84,84,84), UI_DROPDOWN=RGB(40,40,40), UI_TEXT=RGB(224,224,224), UI_BLUE=RGB(71,114,179);
+std::vector<HWND> editorPanels;
+HHOOK hook, mouseHook;
+NOTIFYICONDATAW tray{};
+wstring configPath;
+bool loading = false, paused = false, held = false, visible = false, cancelled = false, dirty = false;
+HWND target;
+POINT center, originalCursor;
+int activeProfile = -1, selected = -1, editProfile = 0, editSector = 0, overlayRadius = 170, overlayDead = 36, overlayDpi = 96;
+Action pendingAction;
+UINT taskbarCreated;
+HICON appIcon;
+ULONG_PTR graphicsToken;
+
+struct Card { wstring label; double x=0,y=0,width=0,height=0; };
+struct CardLayout { std::vector<Card> cards; double half=0, dead=0, compact=1; int font=0; };
+CardLayout LayoutCards(const Profile* profile) {
+    CardLayout layout; layout.font=MulDiv(config.font,96,72);
+    HDC dc=GetDC(nullptr);
+    HFONT font=CreateFontW(-layout.font,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    auto old=SelectObject(dc,font); TEXTMETRICW tm{}; GetTextMetricsW(dc,&tm);
+    double height=tm.tmHeight+layout.font*1.2;
+    for(int i=0;i<(profile?8:1);i++) {
+        wstring label=profile?profile->actions[i].label:L"Empty"; if(label.empty()) label=L"Empty";
+        label=label.substr(0,128); SIZE size{}; GetTextExtentPoint32W(dc,label.c_str(),(int)label.size(),&size);
+        double width=std::clamp((double)size.cx+layout.font*1.45,54.0,350.0);
+        layout.cards.push_back({label,0,0,width,height});
+    }
+    SelectObject(dc,old); DeleteObject(font); ReleaseDC(nullptr,dc);
+    // Radius changes card positions only. Font size controls the card dimensions.
+    double compact=1,orbit=config.radius;
+    layout.compact=compact;
+    layout.dead=std::min((double)config.dead,std::max(1.0,orbit-8));
+    for(size_t i=0;i<layout.cards.size();i++) {
+        auto& card=layout.cards[i]; double a=(double)i*PI/4-PI/2;
+        card.width*=compact; card.height*=compact;
+        card.x=orbit*std::cos(a); card.y=orbit*std::sin(a);
+        layout.half=std::max({layout.half,std::abs(card.x)+card.width/2+5,std::abs(card.y)+card.height/2+5});
+    }
+    layout.half=std::max(layout.half,layout.dead+10*compact); return layout;
+}
+double LayoutScale(const CardLayout& layout,const RECT& rect) {
+    return std::max(1L,std::min(rect.right-rect.left,rect.bottom-rect.top))/(2*layout.half);
+}
+
+wstring Lower(const wstring& s) {
+    if(s.empty()) return s;
+    int count=LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_LOWERCASE,s.data(),(int)s.size(),nullptr,0,nullptr,nullptr,0);
+    if(!count) return s;
+    wstring result(count,L'\0');
+    if(!LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_LOWERCASE,s.data(),(int)s.size(),result.data(),count,nullptr,nullptr,0)) return s;
+    return result;
+}
+wstring Trim(wstring s) {
+    auto first = s.find_first_not_of(L" \r\n\t");
+    if(first == wstring::npos) return L"";
+    return s.substr(first, s.find_last_not_of(L" \r\n\t") - first + 1);
+}
+wstring Text(HWND h) { int n=GetWindowTextLengthW(h); wstring s(n+1, L'\0'); GetWindowTextW(h,s.data(),n+1); s.resize(n); return s; }
+void SetText(HWND h, const wstring& s) { SetWindowTextW(h,s.c_str()); }
+wstring ExePath() { wchar_t b[32768]; GetModuleFileNameW(nullptr,b,32768); return b; }
+int Number(HWND h, int lo, int hi, int fallback) {
+    try { return std::clamp(std::stoi(Text(h)),lo,hi); } catch(...) { return fallback; }
+}
+wstring Read(const wstring& path, const wstring& section, const wchar_t* key, const wstring& fallback=L"") {
+    wchar_t b[8192]; GetPrivateProfileStringW(section.c_str(),key,fallback.c_str(),b,8192,path.c_str()); return b;
+}
+int ReadInt(const wstring& path, const wstring& section, const wchar_t* key, int fallback, int lo, int hi) {
+    try { return std::clamp(std::stoi(Read(path,section,key)),lo,hi); } catch(...) { return fallback; }
+}
+void Defaults() {
+    Profile explorer; explorer.name=L"File Explorer"; explorer.exe=L"explorer.exe";
+    const wchar_t* labels[]={L"New folder",L"Copy",L"Paste",L"Rename",L"Delete",L"Properties",L"Cut",L"Up"};
+    const wchar_t* keys[]={L"Ctrl+Shift+N",L"Ctrl+C",L"Ctrl+V",L"F2",L"Delete",L"Alt+Enter",L"Ctrl+X",L"Alt+Up"};
+    for(int i=0;i<8;i++) explorer.actions[i]={labels[i],1,keys[i]};
+    Profile blender; blender.name=L"Blender"; blender.exe=L"blender.exe";
+    blender.actions[0]={L"New file",1,L"Ctrl+N"}; blender.actions[1]={L"Open",1,L"Ctrl+O"};
+    blender.actions[2]={L"Save",1,L"Ctrl+S"}; blender.actions[3]={L"Save as",1,L"Ctrl+Shift+S"};
+    blender.actions[4]={L"Delete",1,L"X"}; blender.actions[5]={L"Search / import",1,L"F3"};
+    blender.actions[6]={L"Undo",1,L"Ctrl+Z"}; blender.actions[7]={L"Redo",1,L"Ctrl+Shift+Z"};
+    config.profiles={explorer,blender};
+}
+wstring EnglishDefault(const wstring& label) {
+    static const std::pair<const wchar_t*,const wchar_t*> names[]={
+        {L"\u041f\u0443\u0441\u0442\u043e",L"Empty"},
+        {L"\u041f\u0440\u043e\u0432\u043e\u0434\u043d\u0438\u043a",L"File Explorer"},
+        {L"\u0421\u043e\u0437\u0434\u0430\u0442\u044c \u043f\u0430\u043f\u043a\u0443",L"New folder"},
+        {L"\u041a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c",L"Copy"},
+        {L"\u0412\u0441\u0442\u0430\u0432\u0438\u0442\u044c",L"Paste"},
+        {L"\u041f\u0435\u0440\u0435\u0438\u043c\u0435\u043d\u043e\u0432\u0430\u0442\u044c",L"Rename"},
+        {L"\u0423\u0434\u0430\u043b\u0438\u0442\u044c",L"Delete"},
+        {L"\u0421\u0432\u043e\u0439\u0441\u0442\u0432\u0430",L"Properties"},
+        {L"\u0412\u044b\u0440\u0435\u0437\u0430\u0442\u044c",L"Cut"},
+        {L"\u0412\u0432\u0435\u0440\u0445",L"Up"},
+        {L"\u041d\u043e\u0432\u044b\u0439 \u0444\u0430\u0439\u043b",L"New file"},
+        {L"\u041e\u0442\u043a\u0440\u044b\u0442\u044c",L"Open"},
+        {L"\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c",L"Save"},
+        {L"\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u043a\u0430\u043a",L"Save as"},
+        {L"\u041f\u043e\u0438\u0441\u043a / \u0438\u043c\u043f\u043e\u0440\u0442",L"Search / import"},
+        {L"\u041e\u0442\u043c\u0435\u043d\u0438\u0442\u044c",L"Undo"},
+        {L"\u041f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u044c",L"Redo"},
+        {L"\u041f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435",L"Application"},
+        {L"\u041d\u043e\u0432\u043e\u0435 \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435",L"New application"}
+    };
+    for(const auto& name:names) if(label==name.first) return name.second;
+    return label;
+}
+Settings Load(const wstring& path) {
+    Settings s;
+    s.delay=ReadInt(path,L"General",L"Delay",150,50,1500);
+    s.radius=ReadInt(path,L"General",L"Radius",170,60,400);
+    s.dead=ReadInt(path,L"General",L"DeadZone",36,15,90);
+    s.font=ReadInt(path,L"General",L"Font",14,9,28);
+    s.trigger=ReadInt(path,L"General",L"Trigger",0x29,1,MOUSE_FORWARD);
+    if(!ValidTrigger(s.trigger)) s.trigger=0x29;
+    s.bg=(COLORREF)ReadInt(path,L"General",L"Background",(int)s.bg,0,0xffffff);
+    s.fg=(COLORREF)ReadInt(path,L"General",L"Foreground",(int)s.fg,0,0xffffff);
+    s.accent=(COLORREF)ReadInt(path,L"General",L"Accent",(int)s.accent,0,0xffffff);
+    int n=ReadInt(path,L"General",L"Profiles",0,0,100);
+    for(int i=0;i<n;i++) {
+        wstring sec=L"Profile"+std::to_wstring(i); Profile p;
+        p.name=EnglishDefault(Read(path,sec,L"Name",L"Application")); p.exe=Read(path,sec,L"Exe"); p.title=Read(path,sec,L"Title");
+        p.excluded=ReadInt(path,sec,L"Excluded",0,0,1)!=0;
+        for(int j=0;j<8;j++) {
+            wstring a=sec+L".Action"+std::to_wstring(j);
+            p.actions[j]={EnglishDefault(Read(path,a,L"Label")),ReadInt(path,a,L"Kind",0,0,3),Read(path,a,L"Value")};
+        }
+        s.profiles.push_back(p);
+    }
+    return s;
+}
+bool Save(const wstring& path) {
+    // Build a complete UTF-16 INI beside the destination, then replace it atomically.
+    wstring content=L"[General]\r\n";
+    auto clean=[](wstring s) { for(auto& c:s) if(c==L'\r'||c==L'\n') c=L' '; return s; };
+    auto put=[&](const wstring& k,const wstring& v) { content+=k+L"="+clean(v)+L"\r\n"; };
+    put(L"Version",L"1"); put(L"Delay",std::to_wstring(config.delay)); put(L"Radius",std::to_wstring(config.radius)); put(L"Trigger",std::to_wstring(config.trigger));
+    put(L"DeadZone",std::to_wstring(config.dead)); put(L"Font",std::to_wstring(config.font));
+    put(L"Background",std::to_wstring(config.bg)); put(L"Foreground",std::to_wstring(config.fg)); put(L"Accent",std::to_wstring(config.accent));
+    put(L"Profiles",std::to_wstring(config.profiles.size()));
+    for(size_t i=0;i<config.profiles.size();i++) {
+        auto& p=config.profiles[i]; wstring sec=L"Profile"+std::to_wstring(i);
+        content+=L"\r\n["+sec+L"]\r\n";
+        put(L"Name",p.name); put(L"Exe",p.exe); put(L"Title",p.title); put(L"Excluded",p.excluded?L"1":L"0");
+        for(int j=0;j<8;j++) {
+            content+=L"\r\n["+sec+L".Action"+std::to_wstring(j)+L"]\r\n";
+            put(L"Label",p.actions[j].label); put(L"Kind",std::to_wstring(p.actions[j].kind)); put(L"Value",p.actions[j].value);
+        }
+    }
+    wstring tmp=path+L".tmp";
+    HANDLE f=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE) return false;
+    DWORD written=0; const wchar_t bom=0xfeff;
+    bool ok=WriteFile(f,&bom,2,&written,nullptr)&&written==2;
+    DWORD bytes=(DWORD)(content.size()*sizeof(wchar_t));
+    ok=ok&&WriteFile(f,content.data(),bytes,&written,nullptr)&&written==bytes;
+    ok=ok&&FlushFileBuffers(f); CloseHandle(f);
+    if(ok) ok=MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+    if(!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+bool Matches(const Profile& p,const wstring& exe,const wstring& title) {
+    if(p.exe.empty()&&p.title.empty()) return false;
+    return (p.exe.empty()||Lower(p.exe)==Lower(exe))&&(p.title.empty()||Lower(title).find(Lower(p.title))!=wstring::npos);
+}
+int Match(const wstring& exe,const wstring& title) {
+    // Exclusions always win; specific title rules precede process-only rules.
+    int result=-1, score=-1;
+    for(size_t i=0;i<config.profiles.size();i++) {
+        const auto& p=config.profiles[i]; if(!Matches(p,exe,title)) continue;
+        if(p.excluded) return -2;
+        int s=(!p.exe.empty()?1:0)+(!p.title.empty()?2:0);
+        if(s>score) { result=(int)i; score=s; }
+    }
+    return result;
+}
+int Sector(double x,double y,double dead) {
+    if(x*x+y*y<=dead*dead) return -1;
+    double a=std::atan2(x,-y)+PI/8;
+    if(a<0) a+=2*PI;
+    return ((int)(a/(PI/4)))%8;
+}
+bool Shortcut(const wstring& value,std::vector<WORD>& keys) {
+    keys.clear(); size_t pos=0;
+    while(pos<value.size()) {
+        size_t end=value.find(L'+',pos); if(end==wstring::npos) end=value.size();
+        wstring t=Lower(Trim(value.substr(pos,end-pos))); WORD key=0;
+        if(t==L"ctrl"||t==L"control") key=VK_CONTROL;
+        else if(t==L"shift") key=VK_SHIFT;
+        else if(t==L"alt") key=VK_MENU;
+        else if(t==L"win") key=VK_LWIN;
+        else if(t==L"enter") key=VK_RETURN;
+        else if(t==L"delete"||t==L"del") key=VK_DELETE;
+        else if(t==L"backspace") key=VK_BACK;
+        else if(t==L"escape"||t==L"esc") key=VK_ESCAPE;
+        else if(t==L"tab") key=VK_TAB;
+        else if(t==L"space") key=VK_SPACE;
+        else if(t==L"up") key=VK_UP; else if(t==L"down") key=VK_DOWN;
+        else if(t==L"left") key=VK_LEFT; else if(t==L"right") key=VK_RIGHT;
+        else if(t==L"home") key=VK_HOME; else if(t==L"end") key=VK_END;
+        else if(t==L"pageup") key=VK_PRIOR; else if(t==L"pagedown") key=VK_NEXT;
+        else if(t==L"insert") key=VK_INSERT;
+        else if(t.size()==1&&((t[0]>=L'a'&&t[0]<=L'z')||(t[0]>=L'0'&&t[0]<=L'9'))) key=(WORD)towupper(t[0]);
+        else if(t.size()>=2&&t[0]==L'f') {
+            try { size_t used=0; int n=std::stoi(t.substr(1),&used); if(used!=t.size()-1||n<1||n>24) return false; key=(WORD)(VK_F1+n-1); } catch(...) { return false; }
+        }
+        if(!key) return false;
+        keys.push_back(key); pos=end+1;
+        if(end+1==value.size()) return false;
+    }
+    if(keys.empty()) return false;
+    for(size_t i=0;i+1<keys.size();i++) if(keys[i]!=VK_CONTROL&&keys[i]!=VK_SHIFT&&keys[i]!=VK_MENU&&keys[i]!=VK_LWIN) return false;
+    WORD last=keys.back(); return last!=VK_CONTROL&&last!=VK_SHIFT&&last!=VK_MENU&&last!=VK_LWIN;
+}
+INPUT Key(WORD key,bool up=false,bool scan=false) {
+    INPUT i{}; i.type=INPUT_KEYBOARD; i.ki.dwExtraInfo=INPUT_TAG;
+    if(scan) { i.ki.wScan=key&0xff; i.ki.dwFlags=KEYEVENTF_SCANCODE|((key&0x100)?KEYEVENTF_EXTENDEDKEY:0); }
+    else { i.ki.wVk=key; if(key==VK_DELETE||key==VK_INSERT||key==VK_HOME||key==VK_END||key==VK_PRIOR||key==VK_NEXT||key==VK_UP||key==VK_DOWN||key==VK_LEFT||key==VK_RIGHT||key==VK_LWIN||key==VK_RWIN||key==VK_RCONTROL||key==VK_RMENU) i.ki.dwFlags=KEYEVENTF_EXTENDEDKEY; }
+    if(up) i.ki.dwFlags|=KEYEVENTF_KEYUP; return i;
+}
+void Balloon(const wchar_t* message) {
+    tray.uFlags=NIF_INFO; wcscpy_s(tray.szInfoTitle,L"PieMenu"); wcsncpy_s(tray.szInfo,message,_TRUNCATE);
+    tray.dwInfoFlags=NIIF_INFO; Shell_NotifyIconW(NIM_MODIFY,&tray);
+}
+void Execute(const Action& a) {
+    if(a.kind==0||a.value.empty()) return;
+    if(GetForegroundWindow()!=target||!IsWindow(target)) return;
+    if(a.kind==3) {
+        auto result=ShellExecuteW(nullptr,L"open",a.value.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+        if((INT_PTR)result<=32) Balloon(L"Could not open the file or application.");
+        return;
+    }
+    std::vector<INPUT> inputs;
+    if(a.kind==1) {
+        std::vector<WORD> keys; if(!Shortcut(a.value,keys)) { Balloon(L"Invalid keyboard shortcut."); return; }
+        // Temporarily release physical modifiers, then restore their held state.
+        std::vector<WORD> physical;
+        for(WORD k : {VK_LCONTROL,VK_RCONTROL,VK_LSHIFT,VK_RSHIFT,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN})
+            if(GetAsyncKeyState(k)&0x8000) { physical.push_back(k); inputs.push_back(Key(k,true)); }
+        for(WORD k:keys) inputs.push_back(Key(k));
+        for(auto it=keys.rbegin();it!=keys.rend();++it) inputs.push_back(Key(*it,true));
+        for(WORD k:physical) inputs.push_back(Key(k));
+    } else if(a.kind==2) {
+        for(wchar_t c:a.value) {
+            INPUT i{}; i.type=INPUT_KEYBOARD; i.ki.wScan=c; i.ki.dwFlags=KEYEVENTF_UNICODE; i.ki.dwExtraInfo=INPUT_TAG;
+            inputs.push_back(i); i.ki.dwFlags|=KEYEVENTF_KEYUP; inputs.push_back(i);
+        }
+    }
+    if(!inputs.empty()&&SendInput((UINT)inputs.size(),inputs.data(),sizeof(INPUT))!=inputs.size())
+        Balloon(L"Windows blocked the command. Restart PieMenu as administrator to control an elevated application.");
+}
+void HidePie() { visible=false; selected=-1; ShowWindow(overlay,SW_HIDE); KillTimer(mainWindow,2); }
+void ShowPie() {
+    if(cancelled||GetForegroundWindow()!=target) { cancelled=true; return; }
+    MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromPoint(originalCursor,MONITOR_DEFAULTTONEAREST),&mi);
+    SetWindowPos(overlay,HWND_TOPMOST,originalCursor.x,originalCursor.y,1,1,SWP_NOACTIVATE|SWP_NOREDRAW);
+    overlayDpi=(int)GetDpiForWindow(overlay);
+    int maxRadius=std::max(40,(int)std::min(mi.rcWork.right-mi.rcWork.left,mi.rcWork.bottom-mi.rcWork.top)/2-2);
+    auto layout=LayoutCards(activeProfile>=0?&config.profiles[activeProfile]:nullptr);
+    overlayRadius=std::min((int)std::ceil(layout.half*overlayDpi/96.0),maxRadius);
+    overlayDead=(int)std::lround(layout.dead*overlayRadius/layout.half);
+    center.x=std::clamp(originalCursor.x,mi.rcWork.left+overlayRadius,mi.rcWork.right-overlayRadius);
+    center.y=std::clamp(originalCursor.y,mi.rcWork.top+overlayRadius,mi.rcWork.bottom-overlayRadius);
+    if(center.x!=originalCursor.x||center.y!=originalCursor.y) SetCursorPos(center.x,center.y);
+    selected=-1; visible=true;
+    SetWindowPos(overlay,HWND_TOPMOST,center.x-overlayRadius,center.y-overlayRadius,overlayRadius*2,overlayRadius*2,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    InvalidateRect(overlay,nullptr,FALSE); SetTimer(mainWindow,2,16,nullptr);
+}
+wstring TriggerName(int trigger) {
+    if(trigger==MOUSE_BACK) return L"Mouse 4 (Back)";
+    if(trigger==MOUSE_FORWARD) return L"Mouse 5 (Forward)";
+    if(trigger==0x29) return L"Backtick (~)";
+    static HKL english=LoadKeyboardLayoutW(L"00000409",0);
+    UINT scan=(trigger&0xff)|((trigger&0x100)?0xe000:0);
+    UINT vk=MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,english);
+    if((vk>='A'&&vk<='Z')||(vk>='0'&&vk<='9')) return wstring(1,(wchar_t)vk);
+    if(vk>=VK_F1&&vk<=VK_F24) return L"F"+std::to_wstring(vk-VK_F1+1);
+    switch(vk) {
+        case VK_SPACE:return L"Space";case VK_TAB:return L"Tab";case VK_RETURN:return L"Enter";
+        case VK_BACK:return L"Backspace";case VK_DELETE:return L"Delete";case VK_INSERT:return L"Insert";
+        case VK_HOME:return L"Home";case VK_END:return L"End";case VK_PRIOR:return L"Page Up";case VK_NEXT:return L"Page Down";
+        case VK_UP:return L"Up";case VK_DOWN:return L"Down";case VK_LEFT:return L"Left";case VK_RIGHT:return L"Right";
+        case VK_CAPITAL:return L"Caps Lock";case VK_NUMLOCK:return L"Num Lock";case VK_SCROLL:return L"Scroll Lock";
+    }
+    return L"Scan code "+std::to_wstring(trigger);
+}
+void UpdateTriggerLabel() {
+    SetText(triggerButton,recording?L"Press a key or side button...":TriggerName(config.trigger));
+}
+INPUT MouseButton(int trigger,bool up=false) {
+    INPUT i{}; i.type=INPUT_MOUSE; i.mi.dwFlags=up?MOUSEEVENTF_XUP:MOUSEEVENTF_XDOWN;
+    i.mi.mouseData=trigger==MOUSE_BACK?XBUTTON1:XBUTTON2; i.mi.dwExtraInfo=INPUT_TAG; return i;
+}
+void ReplayTap() {
+    if(IsMouseTrigger(config.trigger)) { INPUT tap[]={MouseButton(config.trigger),MouseButton(config.trigger,true)}; SendInput(2,tap,sizeof(INPUT)); return; }
+    std::vector<INPUT> inputs; std::vector<WORD> shifts;
+    for(WORD key:{VK_LSHIFT,VK_RSHIFT}) if(GetAsyncKeyState(key)&0x8000) shifts.push_back(key);
+    if(tapShift&&shifts.empty()) inputs.push_back(Key(VK_LSHIFT));
+    if(!tapShift) for(WORD key:shifts) inputs.push_back(Key(key,true));
+    inputs.push_back(Key((WORD)config.trigger,false,true)); inputs.push_back(Key((WORD)config.trigger,true,true));
+    if(tapShift&&shifts.empty()) inputs.push_back(Key(VK_LSHIFT,true));
+    if(!tapShift) for(WORD key:shifts) inputs.push_back(Key(key));
+    SendInput((UINT)inputs.size(),inputs.data(),sizeof(INPUT));
+}
+bool BeginHold() {
+    if(paused||IsWindowVisible(mainWindow)||(GetAsyncKeyState(VK_CONTROL)&0x8000)||(GetAsyncKeyState(VK_MENU)&0x8000)||(GetAsyncKeyState(VK_LWIN)&0x8000)||(GetAsyncKeyState(VK_RWIN)&0x8000)) return false;
+    target=GetForegroundWindow();
+    DWORD pid=0; GetWindowThreadProcessId(target,&pid); wchar_t path[32768]{}; DWORD length=32768;
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process) return false;
+    bool queried=QueryFullProcessImageNameW(process,0,path,&length)!=0; CloseHandle(process); if(!queried) return false;
+    wstring exe=path; auto slash=exe.find_last_of(L"\\/"); if(slash!=wstring::npos) exe=exe.substr(slash+1);
+    wchar_t title[2048]; GetWindowTextW(target,title,2048); activeProfile=Match(exe,title); if(activeProfile==-2) return false;
+    held=true; cancelled=false; tapShift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0; GetCursorPos(&originalCursor); SetTimer(mainWindow,1,config.delay,nullptr); return true;
+}
+void EndHold() {
+    KillTimer(mainWindow,1); held=false;
+    if(visible) {
+        POINT p; GetCursorPos(&p); int s=Sector(p.x-center.x,p.y-center.y,overlayDead); HidePie();
+        if(!cancelled&&s>=0&&activeProfile>=0) { pendingAction=config.profiles[activeProfile].actions[s]; PostMessageW(mainWindow,RUN_ACTION,0,0); }
+    } else if(!cancelled&&GetForegroundWindow()==target) ReplayTap();
+}
+LRESULT CALLBACK Keyboard(int code,WPARAM message,LPARAM data) {
+    if(code<0) return CallNextHookEx(hook,code,message,data);
+    const auto& k=*(KBDLLHOOKSTRUCT*)data;
+    if(k.flags&LLKHF_INJECTED) return CallNextHookEx(hook,code,message,data);
+    bool down=message==WM_KEYDOWN||message==WM_SYSKEYDOWN;
+    int physicalCode=(int)k.scanCode|((k.flags&LLKHF_EXTENDED)?0x100:0);
+    if(physicalCode==captureRelease) { if(!down) captureRelease=-1; return 1; }
+    if(recording&&down) {
+        if(k.vkCode==VK_LSHIFT||k.vkCode==VK_RSHIFT||k.vkCode==VK_LCONTROL||k.vkCode==VK_RCONTROL||k.vkCode==VK_LMENU||k.vkCode==VK_RMENU||k.vkCode==VK_LWIN||k.vkCode==VK_RWIN) return CallNextHookEx(hook,code,message,data);
+        if(k.vkCode!=VK_ESCAPE&&k.scanCode) { config.trigger=physicalCode; dirty=true; }
+        recording=false; captureRelease=physicalCode; UpdateTriggerLabel(); return 1;
+    }
+    if(physicalCode==config.trigger) {
+        if(down&&!held&&BeginHold()) return 1;
+        if(held) { if(!down) EndHold(); return 1; }
+    }
+    if(held&&down) {
+        // Preserve normal typing order when another key follows a short tap.
+        if(!visible&&!cancelled&&k.vkCode!=VK_ESCAPE&&GetForegroundWindow()==target) {
+            ReplayTap();
+        }
+        cancelled=true; KillTimer(mainWindow,1); if(visible) HidePie();
+    }
+    return CallNextHookEx(hook,code,message,data);
+}
+int SideButtonCode(WPARAM message,DWORD data) {
+    if(message!=WM_XBUTTONDOWN&&message!=WM_XBUTTONUP) return -1;
+    WORD button=HIWORD(data); return button==XBUTTON1?MOUSE_BACK:button==XBUTTON2?MOUSE_FORWARD:-1;
+}
+LRESULT CALLBACK Mouse(int code,WPARAM message,LPARAM data) {
+    if(code<0) return CallNextHookEx(mouseHook,code,message,data);
+    const auto& m=*(MSLLHOOKSTRUCT*)data;
+    if(m.dwExtraInfo==INPUT_TAG) return CallNextHookEx(mouseHook,code,message,data);
+    int button=SideButtonCode(message,m.mouseData); if(button<0) return CallNextHookEx(mouseHook,code,message,data);
+    bool down=message==WM_XBUTTONDOWN;
+    if(button==captureRelease) { if(!down) captureRelease=-1; return 1; }
+    if(recording&&down) { config.trigger=button; recording=false; captureRelease=button; dirty=true; UpdateTriggerLabel(); return 1; }
+    if(button==config.trigger) {
+        if(down&&!held&&BeginHold()) return 1;
+        if(held) { if(!down) EndHold(); return 1; }
+    }
+    return CallNextHookEx(mouseHook,code,message,data);
+}
+void RoundedCard(Gdiplus::GraphicsPath& path,float x,float y,float w,float h,float radius) {
+    float d=radius*2;
+    path.AddArc(x,y,d,d,180.0f,90.0f); path.AddArc(x+w-d,y,d,d,270.0f,90.0f);
+    path.AddArc(x+w-d,y+h-d,d,d,0.0f,90.0f); path.AddArc(x,y+h-d,d,d,90.0f,90.0f); path.CloseFigure();
+}
+void PaintPie(HDC dc,RECT rect,int chosen,const Profile* profile,bool isPreview=false) {
+    const auto layout=LayoutCards(profile); double scale=LayoutScale(layout,rect);
+    if(isPreview) scale=std::min(scale,GetDpiForWindow(mainWindow)/96.0*PREVIEW_ZOOM);
+    double cx=(rect.left+rect.right)/2.0,cy=(rect.top+rect.bottom)/2.0;
+    auto color=[](COLORREF c) { return Gdiplus::Color(255,GetRValue(c),GetGValue(c),GetBValue(c)); };
+    {
+        Gdiplus::Graphics g(dc); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        for(size_t i=0;i<layout.cards.size();i++) {
+            const auto& c=layout.cards[i]; float x=(float)(cx+(c.x-c.width/2)*scale),y=(float)(cy+(c.y-c.height/2)*scale);
+            float w=(float)(c.width*scale),h=(float)(c.height*scale),corner=(float)(std::min(16.0,c.height*.34)*scale);
+            Gdiplus::GraphicsPath path; RoundedCard(path,x,y,w,h,corner);
+            COLORREF fill=config.bg;
+            if((int)i==chosen&&profile) fill=RGB((GetRValue(config.bg)*4+GetRValue(config.accent))/5,(GetGValue(config.bg)*4+GetGValue(config.accent))/5,(GetBValue(config.bg)*4+GetBValue(config.accent))/5);
+            Gdiplus::SolidBrush brush(color(fill)); g.FillPath(&brush,&path);
+            if((int)i==chosen&&profile) { Gdiplus::Pen border(color(config.accent),(float)std::max(1.0,2*scale)); g.DrawPath(&border,&path); }
+        }
+        float radius=(float)(layout.dead*scale);
+        Gdiplus::Pen track(Gdiplus::Color(255,72,73,80),(float)(7*scale*layout.compact));
+        Gdiplus::Pen ring(color(config.accent),(float)(4*scale*layout.compact));
+        g.DrawEllipse(&track,(float)cx-radius,(float)cy-radius,radius*2,radius*2);
+        g.DrawEllipse(&ring,(float)cx-radius,(float)cy-radius,radius*2,radius*2);
+    }
+    HFONT font=CreateFontW(-std::max(1,(int)std::lround(layout.font*scale)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    auto old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,config.fg);
+    for(const auto& c:layout.cards) {
+        RECT text{(LONG)std::lround(cx+(c.x-c.width/2+11*layout.compact)*scale),(LONG)std::lround(cy+(c.y-c.height/2)*scale),
+            (LONG)std::lround(cx+(c.x+c.width/2-11*layout.compact)*scale),(LONG)std::lround(cy+(c.y+c.height/2)*scale)};
+        DrawTextW(dc,c.label.c_str(),-1,&text,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+    }
+    SelectObject(dc,old); DeleteObject(font);
+}
+LRESULT CALLBACK OverlayProc(HWND h,UINT m,WPARAM w,LPARAM l) {
+    if(m==WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if(m==WM_NCHITTEST) return HTTRANSPARENT;
+    if(m==WM_ERASEBKGND) return 1;
+    if(m==WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps); RECT r; GetClientRect(h,&r);
+        HDC mem=CreateCompatibleDC(dc); HBITMAP bmp=CreateCompatibleBitmap(dc,r.right,r.bottom); HGDIOBJ old=SelectObject(mem,bmp);
+        HBRUSH key=CreateSolidBrush(RGB(1,2,3)); FillRect(mem,&r,key); DeleteObject(key);
+        const Profile* p=activeProfile>=0?&config.profiles[activeProfile]:nullptr;
+        PaintPie(mem,r,selected,p);
+        BitBlt(dc,0,0,r.right,r.bottom,mem,0,0,SRCCOPY); SelectObject(mem,old); DeleteObject(bmp); DeleteDC(mem); EndPaint(h,&ps); return 0;
+    }
+    return DefWindowProcW(h,m,w,l);
+}
+
+enum { ID_PROFILES=100,ID_ADD,ID_REMOVE,ID_NAME,ID_EXE,ID_TITLE,ID_EXCLUDED,ID_LABEL,ID_KIND,ID_VALUE,
+    ID_EXPORT,ID_IMPORT,ID_AUTO,ID_BG,ID_FG,ID_ACCENT,ID_DELAY,ID_RADIUS,ID_DEAD,ID_FONT,ID_PREVIEW,ID_ELEVATE,ID_TRIGGER,
+    ID_APPLICATION_GROUP,ID_ITEM_GROUP,ID_TRIGGER_GROUP,ID_GENERAL_GROUP,ID_PREVIEW_GROUP };
+Gdiplus::Color UiColor(COLORREF c) { return Gdiplus::Color(255,GetRValue(c),GetGValue(c),GetBValue(c)); }
+void FillRounded(HDC dc,const RECT& rect,COLORREF fill,COLORREF border,int radius=UI_CORNER_RADIUS) {
+    Gdiplus::Graphics g(dc); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path; float scale=GetDpiForWindow(mainWindow)/96.0f;
+    float corner=std::min({radius*scale,(rect.right-rect.left-1)/2.0f,(rect.bottom-rect.top-1)/2.0f});
+    RoundedCard(path,(float)rect.left+.5f,(float)rect.top+.5f,(float)(rect.right-rect.left)-1,(float)(rect.bottom-rect.top)-1,corner);
+    Gdiplus::SolidBrush brush(UiColor(fill)); g.FillPath(&brush,&path);
+    Gdiplus::Pen pen(UiColor(border),scale); g.DrawPath(&pen,&path);
+}
+bool InPanel(HWND child) {
+    RECT r; GetWindowRect(child,&r); POINT center{(r.left+r.right)/2,(r.top+r.bottom)/2};
+    for(HWND panel:editorPanels) { RECT p; GetWindowRect(panel,&p); if(PtInRect(&p,center)) return true; }
+    return false;
+}
+// Draw the whole control off-screen so its background and content appear together.
+struct PaintBuffer {
+    HDC target=nullptr, memory=nullptr; HBITMAP bitmap=nullptr; HGDIOBJ previous=nullptr; RECT bounds{};
+    PaintBuffer(HDC dc,const RECT& r):target(dc),bounds(r) {
+        int width=r.right-r.left,height=r.bottom-r.top;
+        if(width<=0||height<=0) return;
+        memory=CreateCompatibleDC(dc); if(!memory) return;
+        bitmap=CreateCompatibleBitmap(dc,width,height);
+        if(!bitmap) { DeleteDC(memory); memory=nullptr; return; }
+        previous=SelectObject(memory,bitmap);
+        SetViewportOrgEx(memory,-r.left,-r.top,nullptr);
+    }
+    HDC Get() const { return memory?memory:target; }
+    ~PaintBuffer() {
+        if(!memory) return;
+        BitBlt(target,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,memory,bounds.left,bounds.top,SRCCOPY);
+        SelectObject(memory,previous); DeleteObject(bitmap); DeleteDC(memory);
+    }
+};
+LRESULT CALLBACK SkinControl(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR kind,DWORD_PTR) {
+    if(m==WM_NCDESTROY) { if(kind==3) RemovePropW(h,L"PieMenu.Hover"); RemoveWindowSubclass(h,SkinControl,kind); return DefSubclassProc(h,m,w,l); }
+    if(kind==4&&m==WM_NCCALCSIZE) {
+        LRESULT result=DefSubclassProc(h,m,w,l);
+        RECT& r=w?((NCCALCSIZE_PARAMS*)l)->rgrc[0]:*(RECT*)l;
+        HDC dc=GetDC(nullptr); auto old=SelectObject(dc,uiFont); TEXTMETRICW metric{}; GetTextMetricsW(dc,&metric);
+        SelectObject(dc,old); ReleaseDC(nullptr,dc);
+        int padding=std::max(0,((int)(r.bottom-r.top)-(int)metric.tmHeight)/2);
+        int side=MulDiv(UI_CORNER_RADIUS+1,(int)GetDpiForWindow(h),96);
+        r.left+=side; r.right-=side; r.top+=padding; r.bottom-=padding; return result;
+    }
+    if(kind==4&&m==WM_NCPAINT) {
+        HDC dc=GetWindowDC(h); RECT window,client; GetWindowRect(h,&window); GetClientRect(h,&client);
+        POINT origin{0,0}; ClientToScreen(h,&origin); OffsetRect(&client,origin.x-window.left,origin.y-window.top);
+        ExcludeClipRect(dc,client.left,client.top,client.right,client.bottom);
+        RECT r{0,0,window.right-window.left,window.bottom-window.top};
+        FillRect(dc,&r,InPanel(h)?panelBrush:darkBrush);
+        FillRounded(dc,r,UI_FIELD,GetFocus()==h?UI_BLUE:UI_FIELD);
+        ReleaseDC(h,dc); return 0;
+    }
+    if(kind==4&&m==WM_NCHITTEST) return HTCLIENT;
+    if(kind==4&&(m==WM_SETFOCUS||m==WM_KILLFOCUS)) RedrawWindow(h,nullptr,nullptr,RDW_FRAME|RDW_INVALIDATE);
+    // Only push buttons have a hover appearance. Repaint once on entry and once
+    // on exit; mouse movement within a control does not change its appearance.
+    if(kind==3&&m==WM_MOUSEMOVE&&!GetPropW(h,L"PieMenu.Hover")) {
+        TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,h,0};
+        if(TrackMouseEvent(&track)) { SetPropW(h,L"PieMenu.Hover",(HANDLE)1); InvalidateRect(h,nullptr,FALSE); }
+    }
+    if(kind==3&&m==WM_MOUSELEAVE&&GetPropW(h,L"PieMenu.Hover")) { RemovePropW(h,L"PieMenu.Hover"); InvalidateRect(h,nullptr,FALSE); }
+    if((kind==1||kind==2||kind==3)&&(m==WM_SETFOCUS||m==WM_KILLFOCUS)) InvalidateRect(h,nullptr,FALSE);
+    if(m==WM_ERASEBKGND&&(kind==1||kind==2||kind==3||kind==5)) return 1;
+    if(m==WM_PAINT&&(kind==1||kind==2||kind==5)) {
+        PAINTSTRUCT ps; HDC target=BeginPaint(h,&ps); RECT r; GetClientRect(h,&r);
+        {
+        PaintBuffer buffer(target,r); HDC dc=buffer.Get();
+        FillRect(dc,&r,InPanel(h)?panelBrush:darkBrush);
+        HFONT old=(HFONT)SelectObject(dc,uiFont); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,UI_TEXT);
+        int dpi=(int)GetDpiForWindow(h); auto s=[&](int value){return MulDiv(value,dpi,96);};
+        auto title=Text(h);
+        if(kind==1) {
+            FillRounded(dc,r,UI_DROPDOWN,GetFocus()==h?UI_BLUE:UI_DROPDOWN);
+            RECT text=r; text.left+=s(8); text.right-=s(27);
+            DrawTextW(dc,title.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+            HPEN pen=CreatePen(PS_SOLID,s(1),UI_TEXT); auto oldPen=SelectObject(dc,pen);
+            int x=r.right-s(13),y=r.bottom/2; MoveToEx(dc,x-s(4),y-s(2),nullptr); LineTo(dc,x,y+s(2)); LineTo(dc,x+s(4),y-s(2));
+            SelectObject(dc,oldPen); DeleteObject(pen);
+        } else if(kind==5) {
+            DrawTextW(dc,title.c_str(),-1,&r,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        } else {
+            bool checked=SendMessageW(h,BM_GETCHECK,0,0)==BST_CHECKED;
+            int side=s(15),top=(r.bottom-side)/2; RECT box{s(1),top,s(1)+side,top+side};
+            FillRounded(dc,box,checked?UI_BLUE:UI_FIELD,GetFocus()==h?UI_TEXT:(checked?UI_BLUE:UI_FIELD));
+            if(checked) { HPEN pen=CreatePen(PS_SOLID,s(2),UI_TEXT); auto oldPen=SelectObject(dc,pen);
+                MoveToEx(dc,box.left+s(3),box.top+s(7),nullptr); LineTo(dc,box.left+s(6),box.top+s(10)); LineTo(dc,box.left+s(12),box.top+s(4)); SelectObject(dc,oldPen); DeleteObject(pen); }
+            RECT text=r; text.left+=s(23); DrawTextW(dc,title.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        }
+        SelectObject(dc,old);
+        }
+        EndPaint(h,&ps); return 0;
+    }
+    LRESULT result=DefSubclassProc(h,m,w,l);
+    if((kind==1&&(m==WM_LBUTTONUP||m==WM_KEYUP||m==CB_SETCURSEL||m==WM_SETTEXT))||
+       (kind==2&&(m==WM_LBUTTONUP||m==WM_KEYUP||m==BM_SETCHECK||m==WM_SETTEXT))||
+       (kind==3&&(m==WM_LBUTTONUP||m==WM_KEYUP||m==WM_SETTEXT))) InvalidateRect(h,nullptr,FALSE);
+    return result;
+}
+void PaintButton(const DRAWITEMSTRUCT& input) {
+    PaintBuffer buffer(input.hDC,input.rcItem); DRAWITEMSTRUCT d=input; d.hDC=buffer.Get();
+    FillRect(d.hDC,&d.rcItem,InPanel(d.hwndItem)?panelBrush:darkBrush);
+    POINT cursor; GetCursorPos(&cursor); ScreenToClient(d.hwndItem,&cursor);
+    bool hover=PtInRect(&d.rcItem,cursor)!=0,selected=(d.itemState&ODS_SELECTED)!=0;
+    COLORREF fill=d.CtlID==IDCANCEL?UI_BLUE:RGB(80,80,80);
+    if(hover) fill=d.CtlID==IDCANCEL?RGB(83,130,196):RGB(96,96,96);
+    if(selected) fill=RGB(62,94,140);
+    FillRounded(d.hDC,d.rcItem,fill,(d.itemState&ODS_FOCUS)?RGB(140,170,210):fill);
+    auto old=SelectObject(d.hDC,uiFont); SetBkMode(d.hDC,TRANSPARENT); SetTextColor(d.hDC,UI_TEXT);
+    if(d.CtlID==ID_BG||d.CtlID==ID_FG||d.CtlID==ID_ACCENT) {
+        RECT swatch=d.rcItem; int inset=MulDiv(5,(int)GetDpiForWindow(mainWindow),96); InflateRect(&swatch,-inset,-inset);
+        COLORREF color=d.CtlID==ID_BG?config.bg:d.CtlID==ID_FG?config.fg:config.accent; FillRounded(d.hDC,swatch,color,color);
+    } else { auto title=Text(d.hwndItem); RECT r=d.rcItem; InflateRect(&r,-4,0); DrawTextW(d.hDC,title.c_str(),-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS); }
+    SelectObject(d.hDC,old);
+}
+HWND Control(const wchar_t* cls,const wchar_t* text,int x,int y,int width,int height,int id,DWORD style=0) {
+    UINT dpi=GetDpiForWindow(mainWindow); auto s=[&](int v) { return MulDiv(v,dpi,96); };
+    bool edit=wcscmp(cls,L"EDIT")==0,combo=wcscmp(cls,L"COMBOBOX")==0,button=wcscmp(cls,L"BUTTON")==0;
+    if(edit&&(id==ID_DELAY||id==ID_RADIUS||id==ID_DEAD||id==ID_FONT)) style|=ES_CENTER;
+    bool check=button&&(style&BS_TYPEMASK)==BS_AUTOCHECKBOX;
+    if(combo) style|=CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;
+    if(button&&!check) style=(style&~BS_TYPEMASK)|BS_OWNERDRAW;
+    HWND c=CreateWindowExW(0,cls,text,
+        WS_CHILD|WS_VISIBLE|style,s(x),s(y),s(width),s(height),mainWindow,(HMENU)(INT_PTR)id,instance,nullptr);
+    SendMessageW(c,WM_SETFONT,(WPARAM)uiFont,TRUE);
+    if(edit) SendMessageW(c,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(s(3),s(3)));
+    if(combo||check||button) SetWindowSubclass(c,SkinControl,combo?1:check?2:3,0);
+    if(edit) { SetWindowSubclass(c,SkinControl,4,0); SetWindowPos(c,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED); }
+    return c;
+}
+void Label(const wchar_t* t,int x,int y,int width=210) { Control(L"STATIC",t,x,y,width,22,0); }
+HWND Edit(int x,int y,int width,int id) { return Control(L"EDIT",L"",x,y,width,26,id,WS_TABSTOP|ES_AUTOHSCROLL); }
+void Parameter(const wchar_t* text,int x,int y,int width) { HWND label=Control(L"STATIC",text,x,y,width,26,0,SS_RIGHT); SetWindowSubclass(label,SkinControl,5,0); }
+void Button(const wchar_t* t,int x,int y,int width,int id) { Control(L"BUTTON",t,x,y,width,28,id,WS_TABSTOP); }
+void Group(const wchar_t* title,int x,int y,int width,int height,int id) {
+    HWND group=Control(L"STATIC",title,x,y,width,height,id,SS_OWNERDRAW|WS_CLIPSIBLINGS);
+    SetWindowPos(group,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    editorPanels.push_back(group);
+}
+void PaintGroup(const DRAWITEMSTRUCT& d) {
+    FillRect(d.hDC,&d.rcItem,darkBrush);
+    float scale=GetDpiForWindow(mainWindow)/96.0f;
+    {
+        Gdiplus::Graphics g(d.hDC); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::GraphicsPath path;
+        RoundedCard(path,(float)d.rcItem.left+scale,(float)d.rcItem.top+scale,
+            (float)(d.rcItem.right-d.rcItem.left)-2*scale,(float)(d.rcItem.bottom-d.rcItem.top)-2*scale,9*scale);
+        Gdiplus::SolidBrush fill(UiColor(UI_PANEL)); g.FillPath(&fill,&path);
+        Gdiplus::Pen border(Gdiplus::Color(255,76,76,76),scale); g.DrawPath(&border,&path);
+    }
+    LOGFONTW desc{}; GetObjectW(uiFont,sizeof(desc),&desc); desc.lfWeight=FW_SEMIBOLD;
+    HFONT font=CreateFontIndirectW(&desc); auto old=SelectObject(d.hDC,font);
+    SetBkMode(d.hDC,TRANSPARENT); SetTextColor(d.hDC,UI_TEXT);
+    RECT title=d.rcItem; title.left+=(int)(16*scale); title.top+=(int)(11*scale); title.bottom=title.top+(int)(22*scale);
+    auto text=Text(d.hwndItem); DrawTextW(d.hDC,text.c_str(),-1,&title,DT_LEFT|DT_SINGLELINE|DT_NOPREFIX);
+    SelectObject(d.hDC,old); DeleteObject(font);
+}
+bool AutoStart() {
+    HKEY key; if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,KEY_QUERY_VALUE,&key)!=ERROR_SUCCESS) return false;
+    wchar_t value[32768]; DWORD size=sizeof(value); bool yes=RegQueryValueExW(key,L"PieMenu",nullptr,nullptr,(BYTE*)value,&size)==ERROR_SUCCESS; RegCloseKey(key); return yes;
+}
+bool SetAutoStart(bool enabled) {
+    HKEY key; if(RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS) return false;
+    wstring value=L"\""+ExePath()+L"\" --background";
+    LSTATUS result=enabled?RegSetValueExW(key,L"PieMenu",0,REG_SZ,(BYTE*)value.c_str(),(DWORD)((value.size()+1)*2)):RegDeleteValueW(key,L"PieMenu");
+    RegCloseKey(key); return result==ERROR_SUCCESS||(!enabled&&result==ERROR_FILE_NOT_FOUND);
+}
+void LoadSector() {
+    loading=true; Action a; if(editProfile>=0) a=config.profiles[editProfile].actions[editSector];
+    SetText(labelEdit,a.label); SendMessageW(kindBox,CB_SETCURSEL,a.kind,0); SetText(valueEdit,a.value);
+    if(itemHint1&&itemHint2) {
+        const wchar_t* first=L""; const wchar_t* second=L"";
+        if(a.kind==1) { first=L"Ctrl+S, Alt+Up, F3"; second=L"Use + between keys."; }
+        else if(a.kind==2) { first=L"Types in the active app."; second=L"Enter one line of text."; }
+        else if(a.kind==3) { first=L"Full file path or URL."; second=L"No launch arguments."; }
+        SetWindowTextW(itemHint1,first); SetWindowTextW(itemHint2,second);
+    }
+    loading=false;
+}
+void LoadProfile() {
+    loading=true; Profile p; if(editProfile>=0) p=config.profiles[editProfile];
+    SetText(nameEdit,p.name); SetText(exeEdit,p.exe); SetText(titleEdit,p.title); SendMessageW(excludedBox,BM_SETCHECK,p.excluded?BST_CHECKED:BST_UNCHECKED,0);
+    loading=false; InvalidateRect(preview,nullptr,FALSE); LoadSector();
+}
+void RefreshProfiles() {
+    loading=true; SendMessageW(profilesBox,CB_RESETCONTENT,0,0);
+    for(auto& p:config.profiles) { wstring t=(p.excluded?L"⏸ ":L"")+p.name; SendMessageW(profilesBox,CB_ADDSTRING,0,(LPARAM)t.c_str()); }
+    if(config.profiles.empty()) editProfile=-1; else editProfile=std::clamp(editProfile,0,(int)config.profiles.size()-1);
+    SendMessageW(profilesBox,CB_SETCURSEL,editProfile,0); loading=false; LoadProfile();
+}
+void LoadGeneral() {
+    loading=true;
+    SetText(delayEdit,std::to_wstring(config.delay)); SetText(radiusEdit,std::to_wstring(config.radius));
+    SetText(deadEdit,std::to_wstring(config.dead)); SetText(fontEdit,std::to_wstring(config.font));
+    SendMessageW(autoBox,BM_SETCHECK,AutoStart()?BST_CHECKED:BST_UNCHECKED,0); loading=false;
+    UpdateTriggerLabel();
+}
+void ReadGeneral() {
+    config.delay=Number(delayEdit,50,1500,150); config.radius=Number(radiusEdit,60,400,170);
+    config.dead=Number(deadEdit,15,90,36); config.font=Number(fontEdit,9,28,14);
+}
+bool Validate() {
+    for(auto& p:config.profiles) {
+        if(p.exe.empty()&&p.title.empty()) { MessageBoxW(mainWindow,L"Enter an executable name or window title for each application.",L"PieMenu",MB_ICONWARNING); return false; }
+        if(p.excluded) continue;
+        for(auto& a:p.actions) {
+            std::vector<WORD> keys;
+            if(a.kind==1&&!Shortcut(a.value,keys)) { wstring msg=p.name+L": invalid shortcut for '"+a.label+L"'. Example: Ctrl+Shift+N."; MessageBoxW(mainWindow,msg.c_str(),L"PieMenu",MB_ICONWARNING); return false; }
+        }
+    }
+    return true;
+}
+bool SaveSettings() {
+    ReadGeneral(); if(!Validate()) return false;
+    if(!Save(configPath)) { MessageBoxW(mainWindow,L"Could not save settings.",L"PieMenu",MB_ICONERROR); return false; }
+    if(!SetAutoStart(SendMessageW(autoBox,BM_GETCHECK,0,0)==BST_CHECKED)) { MessageBoxW(mainWindow,L"Settings saved, but startup could not be updated.",L"PieMenu",MB_ICONWARNING); return false; }
+    dirty=false; LoadGeneral(); return true;
+}
+bool PickFile(bool save,wstring& path) {
+    wchar_t b[32768]=L"PieMenu.ini"; OPENFILENAMEW of{sizeof(of)}; of.hwndOwner=mainWindow; of.lpstrFile=b; of.nMaxFile=32768;
+    of.lpstrFilter=L"PieMenu settings (*.ini)\0*.ini\0\0"; of.lpstrDefExt=L"ini";
+    of.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|(save?OFN_OVERWRITEPROMPT:OFN_FILEMUSTEXIST);
+    bool ok=save?GetSaveFileNameW(&of)!=0:GetOpenFileNameW(&of)!=0; if(ok) path=b; return ok;
+}
+void ChooseColor(COLORREF& color) {
+    static COLORREF custom[16]{}; CHOOSECOLORW c{sizeof(c)}; c.hwndOwner=mainWindow; c.rgbResult=color; c.lpCustColors=custom; c.Flags=CC_FULLOPEN|CC_RGBINIT;
+    if(ChooseColorW(&c)) { color=c.rgbResult; dirty=true; InvalidateRect(preview,nullptr,FALSE); }
+}
+void CreateEditor() {
+    editorPanels.clear();
+    uiFont=CreateFontW(-MulDiv(11,(int)GetDpiForWindow(mainWindow),72),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    Group(L"PieMenu Button",12,12,340,76,ID_TRIGGER_GROUP);
+    Group(L"Application",12,100,340,312,ID_APPLICATION_GROUP);
+    Group(L"Item",12,424,340,212,ID_ITEM_GROUP);
+    Group(L"General",364,360,340,276,ID_GENERAL_GROUP);
+    Group(L"Preview",364,12,340,336,ID_PREVIEW_GROUP);
+    Parameter(L"Application",28,140,100);
+    profilesBox=Control(L"COMBOBOX",L"",140,140,196,240,ID_PROFILES,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP);
+    SendMessageW(profilesBox,CB_SETMINVISIBLE,10,0);
+    Parameter(L"Name",28,178,100); nameEdit=Edit(140,178,196,ID_NAME);
+    Parameter(L"Executable",28,216,100); exeEdit=Edit(140,216,196,ID_EXE);
+    Parameter(L"Window title",28,254,100); titleEdit=Edit(140,254,196,ID_TITLE);
+    excludedBox=Control(L"BUTTON",L"Disable menu",140,292,196,28,ID_EXCLUDED,BS_AUTOCHECKBOX|WS_TABSTOP);
+    Label(L"Both fields must match.",140,332,196);
+    Button(L"Add",218,366,50,ID_ADD); Button(L"Delete",280,366,56,ID_REMOVE);
+    Parameter(L"Button",28,50,100);
+    triggerButton=Control(L"BUTTON",L"PieMenu Button",140,50,196,26,ID_TRIGGER,WS_TABSTOP);
+    preview=Control(L"STATIC",L"",384,42,300,300,ID_PREVIEW,SS_OWNERDRAW|SS_NOTIFY);
+    Parameter(L"Item label",28,460,100); labelEdit=Edit(140,460,196,ID_LABEL);
+    Parameter(L"Action",28,498,100); kindBox=Control(L"COMBOBOX",L"",140,498,196,180,ID_KIND,CBS_DROPDOWNLIST|WS_TABSTOP);
+    for(const wchar_t* t:{L"Empty",L"Keyboard shortcut",L"Type text",L"Open file / app / URL"}) SendMessageW(kindBox,CB_ADDSTRING,0,(LPARAM)t);
+    Parameter(L"Value",28,536,100); valueEdit=Edit(140,536,196,ID_VALUE);
+    itemHint1=Control(L"STATIC",L"",140,574,196,22,0); itemHint2=Control(L"STATIC",L"",140,608,196,22,0);
+    Parameter(L"Hold delay (ms)",376,396,120); delayEdit=Edit(508,396,180,ID_DELAY);
+    Parameter(L"Radius (px)",376,434,120); radiusEdit=Edit(508,434,180,ID_RADIUS);
+    Parameter(L"Cancel radius (px)",376,472,120); deadEdit=Edit(508,472,180,ID_DEAD);
+    Parameter(L"Text size (pt)",376,510,120); fontEdit=Edit(508,510,180,ID_FONT);
+    Parameter(L"BG / Text / Accent",376,548,120);
+    Button(L"Background",508,548,52,ID_BG); Button(L"Text",572,548,52,ID_FG); Button(L"Highlight",636,548,52,ID_ACCENT);
+    Parameter(L"Startup",376,588,120);
+    autoBox=Control(L"BUTTON",L"With Windows",508,588,180,28,ID_AUTO,BS_AUTOCHECKBOX|WS_TABSTOP);
+    Button(L"Import",12,648,100,ID_IMPORT); Button(L"Export",124,648,100,ID_EXPORT);
+    Button(L"Save and close",524,648,180,IDCANCEL);
+    LoadGeneral(); RefreshProfiles();
+}
+void AddTray() {
+    tray={}; tray.cbSize=sizeof(tray); tray.hWnd=mainWindow; tray.uID=1; tray.uCallbackMessage=TRAY;
+    tray.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP; tray.hIcon=appIcon;
+    wcscpy_s(tray.szTip,L"PieMenu - radial menu"); Shell_NotifyIconW(NIM_ADD,&tray);
+}
+HICON CreateAppIcon() {
+    BITMAPV5HEADER info{}; info.bV5Size=sizeof(info); info.bV5Width=32; info.bV5Height=-32; info.bV5Planes=1; info.bV5BitCount=32;
+    info.bV5Compression=BI_BITFIELDS; info.bV5RedMask=0x00ff0000; info.bV5GreenMask=0x0000ff00; info.bV5BlueMask=0x000000ff; info.bV5AlphaMask=0xff000000;
+    DWORD* pixels=nullptr; HDC dc=GetDC(nullptr); HBITMAP color=CreateDIBSection(dc,(BITMAPINFO*)&info,DIB_RGB_COLORS,(void**)&pixels,nullptr,0); ReleaseDC(nullptr,dc);
+    if(!color) return CopyIcon(LoadIconW(nullptr,IDI_APPLICATION));
+    for(int y=0;y<32;y++) for(int x=0;x<32;x++) {
+        double dx=x-15.5,dy=y-15.5,d=std::sqrt(dx*dx+dy*dy); int s=Sector(dx,dy,5);
+        pixels[y*32+x]=d>15?0:(d<5?0xff151820:((s==0||s==1)?0xff75a0ff:0xff404a60));
+        double a=std::atan2(dx,-dy)+PI/8; if(a<0)a+=2*PI;
+        if(d>=5&&d<15&&std::fmod(a,PI/4)<.055) pixels[y*32+x]=0xff151820;
+    }
+    BYTE maskBits[128]{}; HBITMAP mask=CreateBitmap(32,32,1,1,maskBits); ICONINFO ii{TRUE,0,0,mask,color}; HICON icon=CreateIconIndirect(&ii); DeleteObject(mask); DeleteObject(color); return icon;
+}
+void ScrollEditor(HWND h,int position) {
+    SCROLLINFO si{sizeof(si),SIF_POS}; GetScrollInfo(h,SB_VERT,&si); int old=si.nPos;
+    si.nPos=position; SetScrollInfo(h,SB_VERT,&si,TRUE); GetScrollInfo(h,SB_VERT,&si);
+    ScrollWindowEx(h,0,old-si.nPos,nullptr,nullptr,nullptr,nullptr,SW_SCROLLCHILDREN|SW_INVALIDATE|SW_ERASE);
+}
+void OpenEditor() { if(held) { cancelled=true; HidePie(); } ShowWindow(mainWindow,SW_RESTORE); SetForegroundWindow(mainWindow); }
+bool CloseEditor() {
+    recording=false; UpdateTriggerLabel();
+    if(!SaveSettings()) return false;
+    ShowWindow(mainWindow,SW_HIDE); return true;
+}
+LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
+    if(m==WM_DPICHANGED&&uiFont) {
+        ReadGeneral(); bool start=SendMessageW(autoBox,BM_GETCHECK,0,0)==BST_CHECKED;
+        loading=true; HWND child;
+        while((child=GetWindow(h,GW_CHILD))!=nullptr) DestroyWindow(child);
+        DeleteObject(uiFont); uiFont=nullptr;
+        SCROLLINFO scroll{sizeof(scroll),SIF_POS}; scroll.nPos=0; SetScrollInfo(h,SB_VERT,&scroll,TRUE);
+        auto r=*(RECT*)l; MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&mi);
+        r.bottom=std::min(r.bottom,r.top+(mi.rcWork.bottom-mi.rcWork.top)-20);
+        SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        CreateEditor(); SendMessageW(autoBox,BM_SETCHECK,start?BST_CHECKED:BST_UNCHECKED,0); loading=false; InvalidateRect(h,nullptr,TRUE); return 0;
+    }
+    if(m==WM_SIZE) {
+        SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE}; si.nMin=0; si.nMax=MulDiv(688,(int)GetDpiForWindow(h),96)-1; si.nPage=HIWORD(l); SetScrollInfo(h,SB_VERT,&si,TRUE); return 0;
+    }
+    if(m==WM_VSCROLL||m==WM_MOUSEWHEEL) {
+        SCROLLINFO si{sizeof(si),SIF_ALL}; GetScrollInfo(h,SB_VERT,&si); int p=si.nPos;
+        int step=MulDiv(36,(int)GetDpiForWindow(h),96);
+        if(m==WM_MOUSEWHEEL) p-=GET_WHEEL_DELTA_WPARAM(w)*step/WHEEL_DELTA;
+        else switch(LOWORD(w)) { case SB_LINEUP:p-=step;break;case SB_LINEDOWN:p+=step;break;case SB_PAGEUP:p-=(int)si.nPage;break;case SB_PAGEDOWN:p+=(int)si.nPage;break;case SB_THUMBTRACK:p=si.nTrackPos;break;default:break; }
+        ScrollEditor(h,p); return 0;
+    }
+    if(taskbarCreated&&m==taskbarCreated) { AddTray(); return 0; }
+    if(m==OPEN_SETTINGS) { OpenEditor(); return 0; }
+    if(m==RUN_ACTION) { Execute(pendingAction); return 0; }
+    if(m==WM_TIMER) {
+        if(w==1) { KillTimer(h,1); if(held) ShowPie(); }
+        if(w==2&&visible) {
+            if(GetForegroundWindow()!=target) { cancelled=true; HidePie(); }
+            else { POINT p; GetCursorPos(&p); int s=Sector(p.x-center.x,p.y-center.y,overlayDead); if(s!=selected) { selected=s; InvalidateRect(overlay,nullptr,FALSE); } }
+        }
+        return 0;
+    }
+    if(m==WM_CLOSE) { CloseEditor(); return 0; }
+    if(m==WM_ENDSESSION&&w) { if(hook) UnhookWindowsHookEx(hook); if(mouseHook) UnhookWindowsHookEx(mouseHook); Shell_NotifyIconW(NIM_DELETE,&tray); return 0; }
+    if(m==TRAY&&(l==WM_RBUTTONUP||l==WM_LBUTTONDBLCLK)) {
+        if(l==WM_LBUTTONDBLCLK) OpenEditor();
+        else {
+            HMENU menu=CreatePopupMenu(); AppendMenuW(menu,MF_STRING,1,L"Settings"); AppendMenuW(menu,MF_STRING|(paused?MF_CHECKED:0),2,L"Pause");
+            AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,3,L"Exit"); POINT p; GetCursorPos(&p); SetForegroundWindow(h);
+            int result=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,h,nullptr); DestroyMenu(menu); PostMessageW(h,WM_NULL,0,0);
+            if(result==1) OpenEditor();
+            if(result==2) { paused=!paused; if(held) { cancelled=true; HidePie(); } wcscpy_s(tray.szTip,paused?L"PieMenu - paused":L"PieMenu - radial menu"); tray.uFlags=NIF_TIP; Shell_NotifyIconW(NIM_MODIFY,&tray); }
+            if(result==3&&CloseEditor()) DestroyWindow(h);
+        }
+        return 0;
+    }
+    if(m==WM_COMMAND) {
+        int id=LOWORD(w), event=HIWORD(w); if(loading) return 0;
+        if(id==ID_PROFILES&&event==CBN_SELCHANGE) { editProfile=(int)SendMessageW(profilesBox,CB_GETCURSEL,0,0); editSector=0; LoadProfile(); }
+        else if(id==ID_ADD) { if(config.profiles.size()>=100) return 0; Profile p; p.name=L"New application"; config.profiles.push_back(p); editProfile=(int)config.profiles.size()-1; editSector=0; dirty=true; RefreshProfiles(); }
+        else if(id==ID_REMOVE&&editProfile>=0) {
+            if(MessageBoxW(h,L"Delete the selected application rule?",L"PieMenu",MB_YESNO|MB_ICONQUESTION)==IDYES) { config.profiles.erase(config.profiles.begin()+editProfile); dirty=true; RefreshProfiles(); }
+        }
+        else if((event==EN_CHANGE&&(id==ID_NAME||id==ID_EXE||id==ID_TITLE||id==ID_LABEL||id==ID_VALUE))||id==ID_EXCLUDED||(id==ID_KIND&&event==CBN_SELCHANGE)) {
+            if(editProfile<0) return 0;
+            auto& p=config.profiles[editProfile]; dirty=true;
+            p.name=Text(nameEdit); p.exe=Trim(Text(exeEdit)); p.title=Text(titleEdit); p.excluded=SendMessageW(excludedBox,BM_GETCHECK,0,0)==BST_CHECKED;
+            auto& a=p.actions[editSector]; a.label=Text(labelEdit); a.kind=(int)SendMessageW(kindBox,CB_GETCURSEL,0,0); a.value=Text(valueEdit);
+            if(id==ID_KIND&&event==CBN_SELCHANGE) LoadSector();
+            if(id==ID_NAME||id==ID_EXCLUDED) {
+                loading=true; wstring t=(p.excluded?L"⏸ ":L"")+p.name; SendMessageW(profilesBox,CB_DELETESTRING,editProfile,0); SendMessageW(profilesBox,CB_INSERTSTRING,editProfile,(LPARAM)t.c_str()); SendMessageW(profilesBox,CB_SETCURSEL,editProfile,0); loading=false;
+            }
+            InvalidateRect(preview,nullptr,FALSE);
+        }
+        else if(event==EN_CHANGE&&(id==ID_DELAY||id==ID_RADIUS||id==ID_DEAD||id==ID_FONT)) { dirty=true; ReadGeneral(); InvalidateRect(preview,nullptr,FALSE); }
+        else if(id==ID_AUTO) dirty=true;
+        else if(id==ID_TRIGGER) { recording=true; UpdateTriggerLabel(); }
+        else if(id==ID_BG) ChooseColor(config.bg); else if(id==ID_FG) ChooseColor(config.fg); else if(id==ID_ACCENT) ChooseColor(config.accent);
+        else if(id==ID_EXPORT) { ReadGeneral(); if(!Validate()) return 0; wstring path; if(PickFile(true,path)&&!Save(path)) MessageBoxW(h,L"Export failed.",L"PieMenu",MB_ICONERROR); }
+        else if(id==ID_IMPORT) {
+            wstring path; if(PickFile(false,path)) {
+                if(ReadInt(path,L"General",L"Version",0,0,100)!=1) { MessageBoxW(h,L"This is not a supported PieMenu settings file.",L"PieMenu",MB_ICONERROR); return 0; }
+                if(MessageBoxW(h,L"Replace the current menus with settings from this file?",L"PieMenu",MB_YESNO|MB_ICONQUESTION)!=IDYES) return 0;
+                config=Load(path); editProfile=0; editSector=0; dirty=true; LoadGeneral(); RefreshProfiles();
+            }
+        }
+        else if(id==IDCANCEL) CloseEditor();
+        return 0;
+    }
+    if(m==WM_CTLCOLORSTATIC||m==WM_CTLCOLOREDIT||m==WM_CTLCOLORLISTBOX) {
+        COLORREF bg=InPanel((HWND)l)?UI_PANEL:UI_ROOT; HBRUSH brush=InPanel((HWND)l)?panelBrush:darkBrush;
+        if(m==WM_CTLCOLOREDIT) { bg=UI_FIELD; brush=fieldBrush; }
+        if(m==WM_CTLCOLORLISTBOX||(HWND)l==profilesBox||(HWND)l==kindBox) { bg=UI_DROPDOWN; brush=dropdownBrush; }
+        SetTextColor((HDC)w,UI_TEXT); SetBkColor((HDC)w,bg); return (LRESULT)brush;
+    }
+    if(m==WM_MEASUREITEM&&((MEASUREITEMSTRUCT*)l)->CtlType==ODT_COMBOBOX) { ((MEASUREITEMSTRUCT*)l)->itemHeight=MulDiv(24,(int)GetDpiForWindow(h),96); return TRUE; }
+    if(m==WM_ERASEBKGND) { RECT r; GetClientRect(h,&r); FillRect((HDC)w,&r,darkBrush); return 1; }
+    if(m==WM_DRAWITEM) {
+        auto& d=*(DRAWITEMSTRUCT*)l;
+        if(d.CtlType==ODT_BUTTON) { PaintButton(d); return TRUE; }
+        if(d.CtlType==ODT_COMBOBOX) {
+            HBRUSH brush=CreateSolidBrush(d.itemState&ODS_SELECTED?UI_BLUE:UI_DROPDOWN); FillRect(d.hDC,&d.rcItem,brush); DeleteObject(brush);
+            if(d.itemID!=(UINT)-1) {
+                int length=(int)SendMessageW(d.hwndItem,CB_GETLBTEXTLEN,d.itemID,0);
+                if(length>=0) { wstring text(length+1,L'\0'); SendMessageW(d.hwndItem,CB_GETLBTEXT,d.itemID,(LPARAM)text.data());
+                    auto old=SelectObject(d.hDC,uiFont); SetTextColor(d.hDC,UI_TEXT); SetBkMode(d.hDC,TRANSPARENT); RECT r=d.rcItem; InflateRect(&r,-8,0);
+                    DrawTextW(d.hDC,text.c_str(),length,&r,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS); SelectObject(d.hDC,old); }
+            }
+            return TRUE;
+        }
+        if(d.CtlID==ID_APPLICATION_GROUP||d.CtlID==ID_ITEM_GROUP||d.CtlID==ID_TRIGGER_GROUP||d.CtlID==ID_GENERAL_GROUP||d.CtlID==ID_PREVIEW_GROUP) { PaintGroup(d); return TRUE; }
+    }
+    if(m==WM_DRAWITEM&&((DRAWITEMSTRUCT*)l)->CtlID==ID_PREVIEW) {
+        auto& d=*(DRAWITEMSTRUCT*)l;
+        FillRect(d.hDC,&d.rcItem,panelBrush);
+        PaintPie(d.hDC,d.rcItem,editSector,editProfile>=0?&config.profiles[editProfile]:nullptr,true); return TRUE;
+    }
+    if(m==WM_PARENTNOTIFY&&LOWORD(w)==WM_LBUTTONDOWN) {
+        POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; RECT r; GetWindowRect(preview,&r); MapWindowPoints(nullptr,h,(POINT*)&r,2);
+        if(PtInRect(&r,p)) {
+            auto layout=LayoutCards(editProfile>=0?&config.profiles[editProfile]:nullptr);
+            double scale=std::min(LayoutScale(layout,r),GetDpiForWindow(h)/96.0*PREVIEW_ZOOM);
+            int s=Sector(p.x-(r.left+r.right)/2,p.y-(r.top+r.bottom)/2,layout.dead*scale);
+            if(s>=0) { editSector=s; LoadSector(); InvalidateRect(preview,nullptr,FALSE); }
+        }
+    }
+    if(m==WM_DESTROY) { Shell_NotifyIconW(NIM_DELETE,&tray); if(hook) UnhookWindowsHookEx(hook); if(mouseHook) UnhookWindowsHookEx(mouseHook); hook=nullptr; mouseHook=nullptr; HidePie(); PostQuitMessage(0); return 0; }
+    return DefWindowProcW(h,m,w,l);
+}
+int SelfTest() {
+    int failures=0; auto check=[&](bool ok,const char* name) { if(!ok) { std::printf("FAIL: %s\n",name); ++failures; } };
+    HWND host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP|WS_VISIBLE,-32000,-32000,200,100,nullptr,nullptr,instance,nullptr);
+    HWND button=host?CreateWindowExW(0,L"BUTTON",L"Test",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,0,0,90,28,host,nullptr,instance,nullptr):nullptr;
+    HWND edit=host?CreateWindowExW(0,L"EDIT",L"Test",WS_CHILD|WS_VISIBLE,0,35,90,26,host,nullptr,instance,nullptr):nullptr;
+    check(host&&button&&edit,"create hover test controls");
+    if(button&&edit) {
+        SetWindowSubclass(button,SkinControl,3,0); SetWindowSubclass(edit,SkinControl,4,0);
+        ValidateRect(button,nullptr); SendMessageW(button,WM_MOUSEMOVE,0,MAKELPARAM(10,10));
+        check(GetPropW(button,L"PieMenu.Hover")&&GetUpdateRect(button,nullptr,FALSE),"button repaints on hover entry");
+        ValidateRect(button,nullptr);
+        for(int i=0;i<100;i++) SendMessageW(button,WM_MOUSEMOVE,0,MAKELPARAM(10+i%40,10));
+        check(!GetUpdateRect(button,nullptr,FALSE),"moving within button does not trigger repaint");
+        SendMessageW(button,WM_MOUSELEAVE,0,0);
+        check(!GetPropW(button,L"PieMenu.Hover")&&GetUpdateRect(button,nullptr,FALSE),"button repaints on hover exit");
+        ValidateRect(edit,nullptr);
+        for(int i=0;i<100;i++) SendMessageW(edit,WM_MOUSEMOVE,0,MAKELPARAM(10+i%40,10));
+        check(!GetUpdateRect(edit,nullptr,FALSE),"moving over an edit field does not trigger repaint");
+    }
+    if(host) DestroyWindow(host);
+    Defaults(); Settings initial=config; bool separated=true,contained=true,directions=true,clearCenter=true,exactRadius=true;
+    for(int font:{9,14,28}) for(int radius:{60,80,100,120,140,150,170,400}) for(int dead:{15,36,90}) {
+        config.font=font; config.radius=radius; config.dead=dead;
+        auto layout=LayoutCards(&config.profiles[0]);
+        for(size_t i=0;i<layout.cards.size();i++) {
+            const auto& a=layout.cards[i];
+            contained=contained&&std::abs(a.x)+a.width/2<layout.half&&std::abs(a.y)+a.height/2<layout.half;
+            directions=directions&&Sector(a.x,a.y,layout.dead)==(int)i;
+            exactRadius=exactRadius&&std::abs(std::hypot(a.x,a.y)-radius)<.001;
+            double dx=std::max(0.0,std::abs(a.x)-a.width/2),dy=std::max(0.0,std::abs(a.y)-a.height/2);
+            if(radius>=300) clearCenter=clearCenter&&dx*dx+dy*dy>std::pow(layout.dead+4*layout.compact,2);
+            for(size_t j=i+1;j<layout.cards.size();j++) {
+                const auto& b=layout.cards[j];
+                if(radius>=300) separated=separated&&(std::abs(a.x-b.x)>(a.width+b.width)/2||std::abs(a.y-b.y)>(a.height+b.height)/2);
+            }
+        }
+    }
+    check(separated,"cards do not overlap with sufficient radius"); check(contained,"cards fit overlay bounds");
+    check(directions,"card centers match gesture sectors"); check(clearCenter,"cancel ring remains clear"); config=initial;
+    check(exactRadius,"card orbit honors requested radius including below 150");
+    bool smaller=true; double previous=0,previewPrevious=0; RECT previewRect{0,0,300,300};
+    for(int radius:{60,80,100,120,140,150}) {
+        config.radius=radius; auto layout=LayoutCards(&config.profiles[0]);
+        double shown=layout.half*std::min(LayoutScale(layout,previewRect),PREVIEW_ZOOM);
+        smaller=smaller&&layout.half>previous&&shown>previewPrevious;
+        previous=layout.half; previewPrevious=shown;
+    }
+    check(smaller,"smaller radii shrink the actual menu and preview"); config=initial;
+    config.radius=60; auto compactLayout=LayoutCards(&config.profiles[0]);
+    config.radius=200; auto largeLayout=LayoutCards(&config.profiles[0]);
+    check(compactLayout.font==largeLayout.font&&compactLayout.cards[0].width==largeLayout.cards[0].width&&compactLayout.cards[0].height==largeLayout.cards[0].height,"radius does not change card or text size");
+    config.font=28; auto largerText=LayoutCards(&config.profiles[0]);
+    check(largerText.font>largeLayout.font&&largerText.cards[0].width>largeLayout.cards[0].width&&largerText.cards[0].height>largeLayout.cards[0].height,"text size changes card dimensions"); config=initial;
+    check(Sector(0,0,36)==-1,"center"); check(Sector(0,-100,36)==0,"north"); check(Sector(100,0,36)==2,"east");
+    check(Sector(0,10000,36)==4,"unbounded south"); check(Sector(-100,-100,36)==7,"northwest");
+    std::vector<WORD> keys; check(Shortcut(L"Ctrl+Shift+N",keys)&&keys.size()==3,"shortcut"); check(!Shortcut(L"Ctrl+",keys),"trailing plus");
+    check(!Shortcut(L"F25",keys),"invalid F key"); check(!Shortcut(L"F3oops",keys),"invalid suffix"); check(!Shortcut(L"A+B",keys),"modifier order");
+    INPUT extended=Key(0x129,false,true); check(extended.ki.wScan==0x29&&(extended.ki.dwFlags&KEYEVENTF_EXTENDEDKEY),"extended trigger scan code");
+    Profile p; p.exe=L"EXPLORER.EXE"; p.title=L"Документы";
+    check(Matches(p,L"explorer.exe",L"Мои документы"),"case insensitive match"); check(!Matches(p,L"blender.exe",L"Документы"),"both rules required");
+    config.profiles={p}; Profile generic; generic.exe=L"explorer.exe"; config.profiles.insert(config.profiles.begin(),generic);
+    check(Match(L"explorer.exe",L"Документы")==1,"specific title priority"); config.profiles[0].excluded=true;
+    check(Match(L"explorer.exe",L"Документы")==-2,"exclusion priority");
+    wchar_t dir[MAX_PATH],name[MAX_PATH]; GetTempPathW(MAX_PATH,dir); GetTempFileNameW(dir,L"pie",0,name);
+    config.profiles[0].name=L"Кириллица"; config.profiles[0].actions[2]={L"Тест",1,L"Ctrl+S"};
+    config.trigger=0x129; check(Save(name),"save"); Settings loaded=Load(name);
+    check(loaded.profiles.size()==2&&loaded.profiles[0].name==L"Кириллица"&&loaded.profiles[0].actions[2].value==L"Ctrl+S","unicode roundtrip");
+    check(loaded.trigger==0x129,"trigger roundtrip");
+    check(ValidTrigger(MOUSE_BACK)&&ValidTrigger(MOUSE_FORWARD)&&!ValidTrigger(0x200),"mouse trigger validation");
+    check(SideButtonCode(WM_XBUTTONDOWN,MAKELONG(0,XBUTTON1))==MOUSE_BACK&&SideButtonCode(WM_XBUTTONUP,MAKELONG(0,XBUTTON2))==MOUSE_FORWARD,"side button decoding");
+    check(SideButtonCode(WM_MOUSEWHEEL,MAKELONG(0,XBUTTON1))==-1,"wheel is not a side button");
+    for(int button:{MOUSE_BACK,MOUSE_FORWARD}) {
+        MSLLHOOKSTRUCT mouse{}; mouse.mouseData=MAKELONG(0,button==MOUSE_BACK?XBUTTON1:XBUTTON2);
+        recording=true; captureRelease=-1;
+        check(Mouse(HC_ACTION,WM_XBUTTONDOWN,(LPARAM)&mouse)==1&&config.trigger==button&&!recording,"record mouse side button");
+        check(Mouse(HC_ACTION,WM_XBUTTONUP,(LPARAM)&mouse)==1&&captureRelease==-1,"suppress captured mouse release");
+        INPUT down=MouseButton(button),up=MouseButton(button,true);
+        check(down.type==INPUT_MOUSE&&down.mi.dwFlags==MOUSEEVENTF_XDOWN&&up.mi.dwFlags==MOUSEEVENTF_XUP&&down.mi.mouseData==HIWORD(mouse.mouseData)&&up.mi.dwExtraInfo==INPUT_TAG,"mouse tap replay events");
+        check(Save(name)&&Load(name).trigger==button,"mouse trigger roundtrip");
+    }
+    KBDLLHOOKSTRUCT keyboard{}; keyboard.vkCode=VK_F1; keyboard.scanCode=0x3b; recording=true;
+    check(Keyboard(HC_ACTION,WM_KEYDOWN,(LPARAM)&keyboard)==1&&config.trigger==0x3b&&!recording,"switch from mouse back to keyboard");
+    check(Keyboard(HC_ACTION,WM_KEYUP,(LPARAM)&keyboard)==1&&captureRelease==-1,"suppress captured keyboard release");
+    check(TriggerName(MOUSE_BACK)==L"Mouse 4 (Back)"&&TriggerName(MOUSE_FORWARD)==L"Mouse 5 (Forward)","English mouse trigger names");
+    check(EnglishDefault(L"\u041f\u0440\u043e\u0432\u043e\u0434\u043d\u0438\u043a")==L"File Explorer","translate saved default labels");
+    DeleteFileW(name); std::printf("%d failures\n",failures); return failures?1:0;
+}
+int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int) {
+    instance=inst;
+    if(wcsstr(args,L"--self-test")) return SelfTest();
+    SetThreadUILanguage(MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US));
+    Gdiplus::GdiplusStartupInput graphicsInput;
+    if(Gdiplus::GdiplusStartup(&graphicsToken,&graphicsInput,nullptr)!=Gdiplus::Ok) return 1;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HANDLE mutex=nullptr;
+    for(int attempt=0;attempt<40;attempt++) {
+        mutex=CreateMutexW(nullptr,FALSE,L"Local\\PieMenu.Desktop.v1");
+        if(mutex&&GetLastError()!=ERROR_ALREADY_EXISTS) break;
+        if(mutex) { CloseHandle(mutex); mutex=nullptr; }
+        if(!wcsstr(args,L"--wait")) { HWND other=FindWindowW(L"PieMenu.Settings",nullptr); if(other) PostMessageW(other,OPEN_SETTINGS,0,0); return 0; }
+        Sleep(100);
+    }
+    if(!mutex) return 1;
+    wchar_t roaming[MAX_PATH]; if(FAILED(SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,roaming))) { CloseHandle(mutex); return 1; }
+    wstring folder=wstring(roaming)+L"\\PieMenu"; CreateDirectoryW(folder.c_str(),nullptr); configPath=folder+L"\\settings.ini";
+    if(GetFileAttributesW(configPath.c_str())==INVALID_FILE_ATTRIBUTES) { Defaults(); if(!Save(configPath)) { MessageBoxW(nullptr,L"Could not create the settings file.",L"PieMenu",MB_ICONERROR); CloseHandle(mutex); return 1; } }
+    else config=Load(configPath);
+    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES}; InitCommonControlsEx(&controls);
+    darkBrush=CreateSolidBrush(UI_ROOT); panelBrush=CreateSolidBrush(UI_PANEL); fieldBrush=CreateSolidBrush(UI_FIELD); dropdownBrush=CreateSolidBrush(UI_DROPDOWN);
+    appIcon=CreateAppIcon();
+    WNDCLASSW wc{}; wc.hInstance=inst; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=appIcon; wc.lpszClassName=L"PieMenu.Settings"; wc.lpfnWndProc=MainProc; RegisterClassW(&wc);
+    wc.lpszClassName=L"PieMenu.Overlay"; wc.lpfnWndProc=OverlayProc; RegisterClassW(&wc);
+    int dpi=(int)GetDpiForSystem(); RECT size{0,0,MulDiv(716,dpi,96),MulDiv(688,dpi,96)};
+    DWORD windowStyle=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VSCROLL;
+    AdjustWindowRectExForDpi(&size,windowStyle,FALSE,0,dpi);
+    RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    mainWindow=CreateWindowExW(0,L"PieMenu.Settings",L"PieMenu - Settings",windowStyle,work.left+10,work.top+10,size.right-size.left,std::min((int)(size.bottom-size.top),(int)(work.bottom-work.top)-20),nullptr,nullptr,inst,nullptr);
+    if(!mainWindow) { CloseHandle(mutex); return 1; }
+    BOOL dark=TRUE; DwmSetWindowAttribute(mainWindow,20,&dark,sizeof(dark));
+    COLORREF caption=UI_ROOT,textColor=UI_TEXT; DwmSetWindowAttribute(mainWindow,35,&caption,sizeof(caption)); DwmSetWindowAttribute(mainWindow,36,&textColor,sizeof(textColor));
+    overlay=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,L"PieMenu.Overlay",L"",WS_POPUP,0,0,1,1,nullptr,nullptr,inst,nullptr);
+    SetLayeredWindowAttributes(overlay,RGB(1,2,3),255,LWA_COLORKEY);
+    CreateEditor(); taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated"); AddTray();
+    hook=SetWindowsHookExW(WH_KEYBOARD_LL,Keyboard,inst,0);
+    mouseHook=SetWindowsHookExW(WH_MOUSE_LL,Mouse,inst,0);
+    if(!hook||!mouseHook) { MessageBoxW(mainWindow,L"Could not register the keyboard or mouse trigger.",L"PieMenu",MB_ICONERROR); DestroyWindow(mainWindow); }
+    else if(!wcsstr(args,L"--background")) OpenEditor();
+    MSG msg; while(GetMessageW(&msg,nullptr,0,0)>0) { if(!IsWindowVisible(mainWindow)||!IsDialogMessageW(mainWindow,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+    if(IsWindow(overlay)) DestroyWindow(overlay); DeleteObject(uiFont); DeleteObject(darkBrush); DeleteObject(panelBrush); DeleteObject(fieldBrush); DeleteObject(dropdownBrush); DestroyIcon(appIcon); CloseHandle(mutex); Gdiplus::GdiplusShutdown(graphicsToken); return 0;
+}
