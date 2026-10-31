@@ -1,0 +1,37 @@
+[Setup]
+AppId={{4B18303A-E5DE-4FCA-A3BD-150C01072D01}
+AppName=PieMenu
+AppVersion=0.1.0
+AppPublisher=PieMenu
+DefaultDirName={localappdata}\Programs\PieMenu
+DefaultGroupName=PieMenu
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=build
+OutputBaseFilename=PieMenu-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+UninstallDisplayIcon={app}\PieMenu.exe
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+
+[Files]
+Source: "build\PieMenu.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\PieMenu"; Filename: "{app}\PieMenu.exe"
+Name: "{autodesktop}\PieMenu"; Filename: "{app}\PieMenu.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "PieMenu"; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\PieMenu.exe"; Description: "Launch PieMenu"; Flags: nowait postinstall skipifsilent
