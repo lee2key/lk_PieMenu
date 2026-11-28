@@ -26,12 +26,26 @@ constexpr UINT TRAY = WM_APP + 1, OPEN_SETTINGS = WM_APP + 2, RUN_ACTION = WM_AP
 constexpr ULONG_PTR INPUT_TAG = 0x5049454D;
 constexpr int MOUSE_BACK = 0x201, MOUSE_FORWARD = 0x202;
 constexpr int UI_CORNER_RADIUS=4;
+constexpr wchar_t UI_FONT_FACE[]=L"Roboto Flex";
+// Register the embedded font privately for this process, including self-tests.
+struct EmbeddedFont {
+    HANDLE handle=nullptr;
+    bool Load(HINSTANCE module) {
+        HRSRC resource=FindResourceW(module,MAKEINTRESOURCEW(102),MAKEINTRESOURCEW(10));
+        if(!resource) return false;
+        HGLOBAL data=LoadResource(module,resource);
+        DWORD count=0;
+        if(data) handle=AddFontMemResourceEx(LockResource(data),SizeofResource(module,resource),nullptr,&count);
+        return handle&&count>0;
+    }
+    ~EmbeddedFont() { if(handle) RemoveFontMemResourceEx(handle); }
+};
 bool IsMouseTrigger(int trigger) { return trigger==MOUSE_BACK||trigger==MOUSE_FORWARD; }
 bool ValidTrigger(int trigger) { return (trigger>0&&trigger<=0x1ff)||IsMouseTrigger(trigger); }
 struct Action { wstring label; int kind = 0; wstring value; }; // 0: empty, 1: shortcut, 2: text, 3: file, 4: app, 5: URL
 struct Profile { wstring name, exe, title; bool excluded = false; bool global = false; Action actions[8]; };
 struct Settings {
-    int delay = 150, radius = 170, dead = 36, font = 14, trigger = 0x29;
+    int delay = 150, radius = 170, dead = 36, font = 14, trigger = MOUSE_BACK;
     COLORREF bg = RGB(29,32,39), fg = RGB(237,239,244), accent = RGB(69,111,220);
     std::vector<Profile> profiles;
 } config;
@@ -65,7 +79,7 @@ struct CardLayout { std::vector<Card> cards; double half=0, dead=0, compact=1; i
 CardLayout LayoutCards(const Profile* profile) {
     CardLayout layout; layout.font=MulDiv(config.font,96,72);
     HDC dc=GetDC(nullptr);
-    HFONT font=CreateFontW(-layout.font,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    HFONT font=CreateFontW(-layout.font,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
     auto old=SelectObject(dc,font); TEXTMETRICW tm{}; GetTextMetricsW(dc,&tm);
     double height=tm.tmHeight+layout.font*1.2;
     for(int i=0;i<(profile?8:1);i++) {
@@ -126,26 +140,12 @@ void Defaults() {
     config=Settings{};
     config.delay=100;
     config.radius=120;
-    config.trigger=513;
+    config.trigger=MOUSE_BACK;
     config.dead=36;
     config.font=14;
     config.bg=2564125;
     config.fg=16052205;
     config.accent=14446405;
-    { Profile p;
-      p.name=L"Blender";
-      p.exe=L"blender.exe";
-      p.title=L"";
-      p.global=false; p.excluded=false;
-      p.actions[0]={L"New File",1,L"Ctrl+N"};
-      p.actions[1]={L"Open",1,L"Ctrl+O"};
-      p.actions[2]={L"Save",1,L"Ctrl+S"};
-      p.actions[3]={L"Save As",1,L"Ctrl+Shift+S"};
-      p.actions[4]={L"Delete",1,L"Delete"};
-      p.actions[5]={L"Search / import",1,L"F3"};
-      p.actions[6]={L"Undo",1,L"Ctrl+Z"};
-      p.actions[7]={L"Redo",1,L"Ctrl+Shift+Z"};
-      config.profiles.push_back(p); }
     { Profile p;
       p.name=L"Global";
       p.exe=L"";
@@ -193,8 +193,8 @@ Settings Load(const wstring& path) {
     s.radius=ReadInt(path,L"General",L"Radius",170,60,400);
     s.dead=ReadInt(path,L"General",L"DeadZone",36,15,90);
     s.font=ReadInt(path,L"General",L"Font",14,9,28);
-    s.trigger=ReadInt(path,L"General",L"Trigger",0x29,1,MOUSE_FORWARD);
-    if(!ValidTrigger(s.trigger)) s.trigger=0x29;
+    s.trigger=ReadInt(path,L"General",L"Trigger",MOUSE_BACK,1,MOUSE_FORWARD);
+    if(!ValidTrigger(s.trigger)) s.trigger=MOUSE_BACK;
     s.bg=(COLORREF)ReadInt(path,L"General",L"Background",(int)s.bg,0,0xffffff);
     s.fg=(COLORREF)ReadInt(path,L"General",L"Foreground",(int)s.fg,0,0xffffff);
     s.accent=(COLORREF)ReadInt(path,L"General",L"Accent",(int)s.accent,0,0xffffff);
@@ -478,7 +478,7 @@ void PaintPie(HDC dc,RECT rect,int chosen,const Profile* profile,bool isPreview=
         g.DrawEllipse(&track,(float)cx-radius,(float)cy-radius,radius*2,radius*2);
         g.DrawEllipse(&ring,(float)cx-radius,(float)cy-radius,radius*2,radius*2);
     }
-    HFONT font=CreateFontW(-std::max(1,(int)std::lround(layout.font*scale)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    HFONT font=CreateFontW(-std::max(1,(int)std::lround(layout.font*scale)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
     auto old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,config.fg);
     for(const auto& c:layout.cards) {
         RECT text{(LONG)std::lround(cx+(c.x-c.width/2+11*layout.compact)*scale),(LONG)std::lround(cy+(c.y-c.height/2)*scale),
@@ -538,41 +538,33 @@ struct PaintBuffer {
         SelectObject(memory,previous); DeleteObject(bitmap); DeleteDC(memory);
     }
 };
-LRESULT CALLBACK SkinControl(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR kind,DWORD_PTR) {
-    if(m==WM_NCDESTROY) { if(kind==3) RemovePropW(h,L"PieMenu.Hover"); RemoveWindowSubclass(h,SkinControl,kind); return DefSubclassProc(h,m,w,l); }
-    // The painted checkbox has its own geometry; make the entire control clickable.
-    if(kind==2&&(m==WM_LBUTTONDOWN||m==WM_LBUTTONDBLCLK)) {
-        SetFocus(h); SetCapture(h); SendMessageW(h,BM_SETSTATE,TRUE,0); return 0;
-    }
-    if(kind==2&&m==WM_LBUTTONUP&&GetCapture()==h) {
-        RECT r; GetClientRect(h,&r); POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
-        ReleaseCapture(); SendMessageW(h,BM_SETSTATE,FALSE,0);
-        if(PtInRect(&r,p)&&IsWindowEnabled(h)) {
-            SendMessageW(h,BM_SETCHECK,SendMessageW(h,BM_GETCHECK,0,0)==BST_CHECKED?BST_UNCHECKED:BST_CHECKED,0);
-            SendMessageW(GetParent(h),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(h),BN_CLICKED),(LPARAM)h);
+LRESULT CALLBACK EditFrameProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR edit) {
+    if(m==WM_ERASEBKGND) return 1;
+    if(m==WM_LBUTTONDOWN) { SetFocus((HWND)edit); return 0; }
+    if(m==WM_PAINT||m==WM_PRINTCLIENT) {
+        PAINTSTRUCT ps;
+        HDC target=m==WM_PAINT?BeginPaint(h,&ps):(HDC)w;
+        RECT bounds; GetClientRect(h,&bounds);
+        {
+            PaintBuffer buffer(target,bounds);
+            HDC dc=buffer.Get();
+            FillRect(dc,&bounds,InPanel(h)?panelBrush:darkBrush);
+            FillRounded(dc,bounds,UI_FIELD,GetFocus()==(HWND)edit?UI_BLUE:UI_FIELD);
         }
-        InvalidateRect(h,nullptr,FALSE); return 0;
+        if(m==WM_PAINT) EndPaint(h,&ps);
+        return 0;
     }
-    if(kind==4&&m==WM_NCCALCSIZE) {
-        LRESULT result=DefSubclassProc(h,m,w,l);
-        RECT& r=w?((NCCALCSIZE_PARAMS*)l)->rgrc[0]:*(RECT*)l;
-        HDC dc=GetDC(nullptr); auto old=SelectObject(dc,uiFont); TEXTMETRICW metric{}; GetTextMetricsW(dc,&metric);
-        SelectObject(dc,old); ReleaseDC(nullptr,dc);
-        int padding=std::max(0,((int)(r.bottom-r.top)-(int)metric.tmHeight)/2);
-        int side=MulDiv(UI_CORNER_RADIUS+1,(int)GetDpiForWindow(h),96);
-        r.left+=side; r.right-=side; r.top+=padding; r.bottom-=padding; return result;
+    return DefSubclassProc(h,m,w,l);
+}
+LRESULT CALLBACK SkinControl(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR kind,DWORD_PTR) {
+    if(m==WM_NCDESTROY) { if(kind==3) RemovePropW(h,L"PieMenu.Hover"); if(kind==2) RemovePropW(h,L"PieMenu.Checked"); RemoveWindowSubclass(h,SkinControl,kind); return DefSubclassProc(h,m,w,l); }
+    if(kind==2&&m==BM_GETCHECK) return GetPropW(h,L"PieMenu.Checked")?BST_CHECKED:BST_UNCHECKED;
+    if(kind==2&&m==BM_SETCHECK) {
+        if(w==BST_CHECKED) SetPropW(h,L"PieMenu.Checked",(HANDLE)1);
+        else RemovePropW(h,L"PieMenu.Checked");
+        InvalidateRect(h,nullptr,FALSE);
+        return 0;
     }
-    if(kind==4&&m==WM_NCPAINT) {
-        HDC dc=GetWindowDC(h); RECT window,client; GetWindowRect(h,&window); GetClientRect(h,&client);
-        POINT origin{0,0}; ClientToScreen(h,&origin); OffsetRect(&client,origin.x-window.left,origin.y-window.top);
-        ExcludeClipRect(dc,client.left,client.top,client.right,client.bottom);
-        RECT r{0,0,window.right-window.left,window.bottom-window.top};
-        FillRect(dc,&r,InPanel(h)?panelBrush:darkBrush);
-        FillRounded(dc,r,UI_FIELD,GetFocus()==h?UI_BLUE:UI_FIELD);
-        ReleaseDC(h,dc); return 0;
-    }
-    if(kind==4&&m==WM_NCHITTEST) return HTCLIENT;
-    if(kind==4&&(m==WM_SETFOCUS||m==WM_KILLFOCUS)) RedrawWindow(h,nullptr,nullptr,RDW_FRAME|RDW_INVALIDATE);
     // Only push buttons have a hover appearance. Repaint once on entry and once
     // on exit; mouse movement within a control does not change its appearance.
     if(kind==3&&m==WM_MOUSEMOVE&&!GetPropW(h,L"PieMenu.Hover")) {
@@ -582,7 +574,7 @@ LRESULT CALLBACK SkinControl(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR kind,DWORD
     if(kind==3&&m==WM_MOUSELEAVE&&GetPropW(h,L"PieMenu.Hover")) { RemovePropW(h,L"PieMenu.Hover"); InvalidateRect(h,nullptr,FALSE); }
     if((kind==1||kind==2||kind==3)&&(m==WM_SETFOCUS||m==WM_KILLFOCUS)) InvalidateRect(h,nullptr,FALSE);
     if(m==WM_ERASEBKGND&&(kind==1||kind==2||kind==3||kind==5)) return 1;
-    if(m==WM_PAINT&&(kind==1||kind==2||kind==5)) {
+    if(m==WM_PAINT&&(kind==1||kind==5)) {
         PAINTSTRUCT ps; HDC target=BeginPaint(h,&ps); RECT r; GetClientRect(h,&r);
         {
         PaintBuffer buffer(target,r); HDC dc=buffer.Get();
@@ -597,15 +589,8 @@ LRESULT CALLBACK SkinControl(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR kind,DWORD
             HPEN pen=CreatePen(PS_SOLID,s(1),UI_TEXT); auto oldPen=SelectObject(dc,pen);
             int x=r.right-s(13),y=r.bottom/2; MoveToEx(dc,x-s(4),y-s(2),nullptr); LineTo(dc,x,y+s(2)); LineTo(dc,x+s(4),y-s(2));
             SelectObject(dc,oldPen); DeleteObject(pen);
-        } else if(kind==5) {
-            DrawTextW(dc,title.c_str(),-1,&r,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         } else {
-            bool checked=SendMessageW(h,BM_GETCHECK,0,0)==BST_CHECKED;
-            int side=s(15),top=(r.bottom-side)/2; RECT box{s(1),top,s(1)+side,top+side};
-            FillRounded(dc,box,checked?UI_BLUE:UI_FIELD,GetFocus()==h?UI_TEXT:(checked?UI_BLUE:UI_FIELD));
-            if(checked) { HPEN pen=CreatePen(PS_SOLID,s(2),UI_TEXT); auto oldPen=SelectObject(dc,pen);
-                MoveToEx(dc,box.left+s(3),box.top+s(7),nullptr); LineTo(dc,box.left+s(6),box.top+s(10)); LineTo(dc,box.left+s(12),box.top+s(4)); SelectObject(dc,oldPen); DeleteObject(pen); }
-            RECT text=r; text.left+=s(23); DrawTextW(dc,title.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            DrawTextW(dc,title.c_str(),-1,&r,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         }
         SelectObject(dc,old);
         }
@@ -616,6 +601,35 @@ LRESULT CALLBACK SkinControl(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR kind,DWORD
        (kind==2&&(m==WM_LBUTTONUP||m==WM_KEYUP||m==BM_SETCHECK||m==WM_SETTEXT))||
        (kind==3&&(m==WM_LBUTTONUP||m==WM_KEYUP||m==WM_SETTEXT))) InvalidateRect(h,nullptr,FALSE);
     return result;
+}
+void PaintCheckbox(const DRAWITEMSTRUCT& d) {
+    PaintBuffer buffer(d.hDC,d.rcItem);
+    HDC dc=buffer.Get();
+    const RECT& bounds=d.rcItem;
+    FillRect(dc,&bounds,InPanel(d.hwndItem)?panelBrush:darkBrush);
+    auto scale=[dpi=GetDpiForWindow(d.hwndItem)](int value){ return MulDiv(value,dpi,96); };
+    int side=scale(15),top=bounds.top+(bounds.bottom-bounds.top-side)/2;
+    RECT box{bounds.left+scale(1),top,bounds.left+scale(1)+side,top+side};
+    bool checked=SendMessageW(d.hwndItem,BM_GETCHECK,0,0)==BST_CHECKED;
+    COLORREF fill=checked?UI_BLUE:UI_FIELD;
+    if(d.itemState&ODS_SELECTED) fill=checked?RGB(62,94,140):RGB(96,96,96);
+    FillRounded(dc,box,fill,(d.itemState&ODS_FOCUS)?UI_TEXT:fill);
+    if(checked) {
+        HPEN pen=CreatePen(PS_SOLID,scale(2),UI_TEXT);
+        auto oldPen=SelectObject(dc,pen);
+        MoveToEx(dc,box.left+scale(3),box.top+scale(7),nullptr);
+        LineTo(dc,box.left+scale(6),box.top+scale(10));
+        LineTo(dc,box.left+scale(12),box.top+scale(4));
+        SelectObject(dc,oldPen);
+        DeleteObject(pen);
+    }
+    auto oldFont=SelectObject(dc,uiFont);
+    SetBkMode(dc,TRANSPARENT);
+    SetTextColor(dc,UI_TEXT);
+    RECT text=bounds; text.left+=scale(23);
+    auto title=Text(d.hwndItem);
+    DrawTextW(dc,title.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+    SelectObject(dc,oldFont);
 }
 bool HasButtonIcon(UINT id) {
     return id==ID_ADD||id==ID_REMOVE||id==ID_IMPORT||id==ID_EXPORT||id==IDCANCEL;
@@ -667,19 +681,40 @@ void PaintButton(const DRAWITEMSTRUCT& input) {
     }
     SelectObject(d.hDC,old);
 }
+LRESULT CALLBACK TextEditProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR frame) {
+    if(frame&&m==WM_NCDESTROY) RemovePropW(h,L"PieMenu.EditFrame");
+    if(frame&&(m==WM_SETFOCUS||m==WM_KILLFOCUS)) InvalidateRect((HWND)frame,nullptr,FALSE);
+    // Ctrl+A arrives as character 1 in both regular and inline edit controls.
+    if(m==WM_CHAR&&w==1) { SendMessageW(h,EM_SETSEL,0,-1); return 0; }
+    return DefSubclassProc(h,m,w,l);
+}
 HWND Control(const wchar_t* cls,const wchar_t* text,int x,int y,int width,int height,int id,DWORD style=0) {
     UINT dpi=GetDpiForWindow(mainWindow); auto s=[&](int v) { return MulDiv(v,dpi,96); };
     bool edit=wcscmp(cls,L"EDIT")==0,combo=wcscmp(cls,L"COMBOBOX")==0,button=wcscmp(cls,L"BUTTON")==0;
     if(edit&&(id==ID_DELAY||id==ID_RADIUS||id==ID_DEAD||id==ID_FONT)) style|=ES_CENTER;
     bool check=button&&(style&BS_TYPEMASK)==BS_AUTOCHECKBOX;
     if(combo) style|=CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;
-    if(button&&!check) style=(style&~BS_TYPEMASK)|BS_OWNERDRAW;
+    if(button) style=(style&~BS_TYPEMASK)|BS_OWNERDRAW;
+    HWND frame=nullptr;
+    if(edit&&id!=ID_LABEL) {
+        // The native editor occupies only the flat interior of the painted field.
+        frame=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|SS_NOTIFY,
+            s(x),s(y),s(width),s(height),mainWindow,nullptr,instance,nullptr);
+        x+=5; y+=2; width-=10; height-=4;
+    }
     HWND c=CreateWindowExW(0,cls,text,
         WS_CHILD|WS_VISIBLE|style,s(x),s(y),s(width),s(height),mainWindow,(HMENU)(INT_PTR)id,instance,nullptr);
     SendMessageW(c,WM_SETFONT,(WPARAM)uiFont,TRUE);
     if(edit) SendMessageW(c,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(s(3),s(3)));
     if(combo||check||button) SetWindowSubclass(c,SkinControl,combo?1:check?2:3,0);
-    if(edit) { SetWindowSubclass(c,SkinControl,4,0); SetWindowPos(c,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED); }
+    if(edit) SetWindowSubclass(c,TextEditProc,8,(DWORD_PTR)frame);
+    if(frame) {
+        SetPropW(c,L"PieMenu.EditFrame",frame);
+        SetWindowSubclass(frame,EditFrameProc,9,(DWORD_PTR)c);
+        SetWindowPos(c,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        // Keep the frame above the group panel and directly beneath its editor.
+        SetWindowPos(frame,c,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    }
     return c;
 }
 void Label(const wchar_t* t,int x,int y,int width=210) { Control(L"STATIC",t,x,y,width,22,0); }
@@ -791,7 +826,7 @@ void PositionInlineLabel() {
     auto layout=LayoutCards(&config.profiles[editProfile]); double scale=LayoutScale(layout,r);
     const auto& c=layout.cards[editSector];
     int fontSize=std::max(1,(int)std::lround(layout.font*scale));
-    HFONT next=CreateFontW(-fontSize,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    HFONT next=CreateFontW(-fontSize,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
     SendMessageW(labelEdit,WM_SETFONT,(WPARAM)next,TRUE); if(inlineFont) DeleteObject(inlineFont); inlineFont=next;
     HDC dc=GetDC(labelEdit); auto old=SelectObject(dc,next); TEXTMETRICW tm{}; GetTextMetricsW(dc,&tm); SelectObject(dc,old); ReleaseDC(labelEdit,dc);
     int width=std::max(1,(int)std::floor((c.width-22)*scale)),height=tm.tmHeight;
@@ -810,6 +845,8 @@ LRESULT CALLBACK InlineLabelProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_
     return DefSubclassProc(h,m,w,l);
 }
 LRESULT CALLBACK PreviewEditProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
+    // The buffered paint supplies the complete background with the finished frame.
+    if(m==WM_ERASEBKGND) return 1;
     if(m==WM_LBUTTONDBLCLK&&editProfile>=0) {
         RECT r; GetClientRect(h,&r);
         auto layout=LayoutCards(&config.profiles[editProfile]);
@@ -832,7 +869,7 @@ LRESULT CALLBACK PreviewEditProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_
 }
 void CreateEditor() {
     editorPanels.clear();
-    uiFont=CreateFontW(-MulDiv(11,(int)GetDpiForWindow(mainWindow),72),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    uiFont=CreateFontW(-MulDiv(11,(int)GetDpiForWindow(mainWindow),72),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
     Group(L"PieMenu Button",12,12,340,76,ID_TRIGGER_GROUP);
     Group(L"Application",12,100,340,274,ID_APPLICATION_GROUP);
     Group(L"Item",364,360,340,302,ID_ITEM_GROUP);
@@ -850,7 +887,6 @@ void CreateEditor() {
     triggerButton=Control(L"BUTTON",L"PieMenu Button",140,50,196,26,ID_TRIGGER,WS_TABSTOP);
     preview=Control(L"STATIC",L"",384,42,300,300,ID_PREVIEW,SS_OWNERDRAW|SS_NOTIFY);
     labelEdit=Edit(0,0,100,ID_LABEL); ShowWindow(labelEdit,SW_HIDE);
-    RemoveWindowSubclass(labelEdit,SkinControl,4);
     SendMessageW(labelEdit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
     SetWindowSubclass(labelEdit,InlineLabelProc,6,0);
     SetWindowSubclass(preview,PreviewEditProc,7,0);
@@ -866,7 +902,7 @@ void CreateEditor() {
     Button(L"Background",156,574,52,ID_BG); Button(L"Text",220,574,52,ID_FG); Button(L"Highlight",284,574,52,ID_ACCENT);
     autoBox=Control(L"BUTTON",L"Run on Startup",156,614,180,28,ID_AUTO,BS_AUTOCHECKBOX|WS_TABSTOP);
     Button(L"Import",12,674,100,ID_IMPORT); Button(L"Export",124,674,100,ID_EXPORT);
-    Button(L"Save and Close",524,674,180,IDCANCEL);
+    Button(L"Save",616,674,88,IDCANCEL);
     LoadGeneral(); RefreshProfiles();
 }
 void AddTray() {
@@ -948,6 +984,10 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     }
     if(m==WM_COMMAND) {
         int id=LOWORD(w), event=HIWORD(w); if(loading) return 0;
+        if((id==ID_AUTO||id==ID_EXCLUDED)&&event==BN_CLICKED) {
+            HWND checkbox=(HWND)l;
+            SendMessageW(checkbox,BM_SETCHECK,SendMessageW(checkbox,BM_GETCHECK,0,0)==BST_CHECKED?BST_UNCHECKED:BST_CHECKED,0);
+        }
         if(id==ID_PROFILES&&event==CBN_SELCHANGE) { editProfile=(int)SendMessageW(profilesBox,CB_GETCURSEL,0,0); editSector=0; LoadProfile(); }
         else if(id==ID_ADD) { if(config.profiles.size()>=100) return 0; Profile p; p.name=L"New Application"; config.profiles.push_back(p); editProfile=(int)config.profiles.size()-1; editSector=0; dirty=true; RefreshProfiles(); }
         else if(id==ID_REMOVE&&editProfile>=0&&!config.profiles[editProfile].global) {
@@ -982,7 +1022,7 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     }
     if(m==WM_CTLCOLORSTATIC||m==WM_CTLCOLOREDIT||m==WM_CTLCOLORLISTBOX) {
         COLORREF bg=InPanel((HWND)l)?UI_PANEL:UI_ROOT; HBRUSH brush=InPanel((HWND)l)?panelBrush:darkBrush;
-        if(m==WM_CTLCOLOREDIT) { bg=UI_FIELD; brush=fieldBrush; }
+        if(m==WM_CTLCOLOREDIT||(m==WM_CTLCOLORSTATIC&&GetPropW((HWND)l,L"PieMenu.EditFrame"))) { bg=UI_FIELD; brush=fieldBrush; }
         if(m==WM_CTLCOLORLISTBOX||(HWND)l==profilesBox||(HWND)l==kindBox) { bg=UI_DROPDOWN; brush=dropdownBrush; }
         if((HWND)l==labelEdit) {
             bg=RGB((GetRValue(config.bg)*4+GetRValue(config.accent))/5,(GetGValue(config.bg)*4+GetGValue(config.accent))/5,(GetBValue(config.bg)*4+GetBValue(config.accent))/5);
@@ -994,7 +1034,11 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     if(m==WM_ERASEBKGND) { RECT r; GetClientRect(h,&r); FillRect((HDC)w,&r,darkBrush); return 1; }
     if(m==WM_DRAWITEM) {
         auto& d=*(DRAWITEMSTRUCT*)l;
-        if(d.CtlType==ODT_BUTTON) { PaintButton(d); return TRUE; }
+        if(d.CtlType==ODT_BUTTON) {
+            if(d.CtlID==ID_AUTO||d.CtlID==ID_EXCLUDED) PaintCheckbox(d);
+            else PaintButton(d);
+            return TRUE;
+        }
         if(d.CtlType==ODT_COMBOBOX) {
             HBRUSH brush=CreateSolidBrush(d.itemState&ODS_SELECTED?UI_BLUE:UI_DROPDOWN); FillRect(d.hDC,&d.rcItem,brush); DeleteObject(brush);
             if(d.itemID!=(UINT)-1) {
@@ -1009,8 +1053,9 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
     }
     if(m==WM_DRAWITEM&&((DRAWITEMSTRUCT*)l)->CtlID==ID_PREVIEW) {
         auto& d=*(DRAWITEMSTRUCT*)l;
-        FillRect(d.hDC,&d.rcItem,panelBrush);
-        PaintPie(d.hDC,d.rcItem,editSector,editProfile>=0?&config.profiles[editProfile]:nullptr,true); return TRUE;
+        PaintBuffer buffer(d.hDC,d.rcItem); HDC dc=buffer.Get();
+        FillRect(dc,&d.rcItem,panelBrush);
+        PaintPie(dc,d.rcItem,editSector,editProfile>=0?&config.profiles[editProfile]:nullptr,true); return TRUE;
     }
     if(m==WM_PARENTNOTIFY&&LOWORD(w)==WM_LBUTTONDOWN) {
         POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; RECT r; GetWindowRect(preview,&r); MapWindowPoints(nullptr,h,(POINT*)&r,2);
@@ -1018,7 +1063,7 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
             auto layout=LayoutCards(editProfile>=0?&config.profiles[editProfile]:nullptr);
             double scale=LayoutScale(layout,r);
             int s=Sector(p.x-(r.left+r.right)/2,p.y-(r.top+r.bottom)/2,layout.dead*scale);
-            if(s>=0) { editSector=s; LoadSector(); InvalidateRect(preview,nullptr,FALSE); }
+            if(s>=0&&s!=editSector) { editSector=s; LoadSector(); InvalidateRect(preview,nullptr,FALSE); }
         }
     }
     if(m==WM_DESTROY) { Shell_NotifyIconW(NIM_DELETE,&tray); if(hook) UnhookWindowsHookEx(hook); if(mouseHook) UnhookWindowsHookEx(mouseHook); hook=nullptr; mouseHook=nullptr; HidePie(); PostQuitMessage(0); return 0; }
@@ -1044,7 +1089,10 @@ int SelfTest() {
         check(!GetUpdateRect(edit,nullptr,FALSE),"moving over an edit field does not trigger repaint");
     }
     if(host) DestroyWindow(host);
-    Defaults(); Settings initial=config; bool separated=true,contained=true,directions=true,clearCenter=true,exactRadius=true;
+    Defaults();
+    check(config.profiles.size()==1&&config.profiles[0].global&&config.profiles[0].name==L"Global","only Global is included by default");
+    check(config.trigger==MOUSE_BACK&&Settings{}.trigger==MOUSE_BACK,"Mouse 4 is the default trigger");
+    Settings initial=config; bool separated=true,contained=true,directions=true,clearCenter=true,exactRadius=true;
     for(int font:{9,14,28}) for(int radius:{60,80,100,120,140,150,170,400}) for(int dead:{15,36,90}) {
         config.font=font; config.radius=radius; config.dead=dead;
         auto layout=LayoutCards(&config.profiles[0]);
@@ -1101,6 +1149,10 @@ int SelfTest() {
     check(loaded.profiles.size()==3&&loaded.profiles[0].name==L"Кириллица"&&loaded.profiles[0].actions[2].value==L"Ctrl+S","unicode roundtrip");
     check(loaded.profiles.back().global&&loaded.profiles.back().actions[0].value==L"Ctrl+C","global persistence");
     check(loaded.trigger==0x129,"trigger roundtrip");
+    WritePrivateProfileStringW(L"General",L"Trigger",nullptr,name);
+    check(Load(name).trigger==MOUSE_BACK,"missing trigger defaults to Mouse 4");
+    WritePrivateProfileStringW(L"General",L"Trigger",L"512",name);
+    check(Load(name).trigger==MOUSE_BACK,"invalid trigger defaults to Mouse 4");
     check(ValidTrigger(MOUSE_BACK)&&ValidTrigger(MOUSE_FORWARD)&&!ValidTrigger(0x200),"mouse trigger validation");
     check(SideButtonCode(WM_XBUTTONDOWN,MAKELONG(0,XBUTTON1))==MOUSE_BACK&&SideButtonCode(WM_XBUTTONUP,MAKELONG(0,XBUTTON2))==MOUSE_FORWARD,"side button decoding");
     check(SideButtonCode(WM_MOUSEWHEEL,MAKELONG(0,XBUTTON1))==-1,"wheel is not a side button");
@@ -1118,14 +1170,64 @@ int SelfTest() {
     check(Keyboard(HC_ACTION,WM_KEYUP,(LPARAM)&keyboard)==1&&captureRelease==-1,"suppress captured keyboard release");
     check(TriggerName(MOUSE_BACK)==L"Mouse 4 (Back)"&&TriggerName(MOUSE_FORWARD)==L"Mouse 5 (Forward)","English mouse trigger names");
     check(EnglishDefault(L"\u041f\u0440\u043e\u0432\u043e\u0434\u043d\u0438\u043a")==L"File Explorer","translate saved default labels");
-    Defaults(); editProfile=1; editSector=0;
+    Defaults(); editProfile=0; editSector=0;
     mainWindow=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP|WS_VISIBLE,-32000,-32000,716,714,nullptr,nullptr,instance,nullptr);
     SetWindowSubclass(mainWindow,[](HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR)->LRESULT {
         if(m==WM_COMMAND) return MainProc(h,m,w,l);
         return DefSubclassProc(h,m,w,l);
     },99,0);
     CreateEditor();
+    HDC fontDc=GetDC(mainWindow); auto oldFont=SelectObject(fontDc,uiFont);
+    wchar_t actualFace[LF_FACESIZE]{}; GetTextFaceW(fontDc,LF_FACESIZE,actualFace);
+    check(wcscmp(actualFace,UI_FONT_FACE)==0,"bundled Roboto Flex is used without system installation");
+    LOGFONTW semibold{}; GetObjectW(uiFont,sizeof(semibold),&semibold); semibold.lfWeight=FW_SEMIBOLD;
+    HFONT headingFont=CreateFontIndirectW(&semibold); SelectObject(fontDc,headingFont);
+    GetTextFaceW(fontDc,LF_FACESIZE,actualFace);
+    check(wcscmp(actualFace,UI_FONT_FACE)==0,"group headings use Roboto Flex");
+    SelectObject(fontDc,oldFont); DeleteObject(headingFont); ReleaseDC(mainWindow,fontDc);
     check(!IsWindowVisible(labelEdit),"card name editor initially hidden");
+    bool selectAll=true,alignmentCorrect=true;
+    for(HWND field:{nameEdit,exeEdit,titleEdit,valueEdit,delayEdit,radiusEdit,deadEdit,fontEdit,labelEdit}) {
+        SendMessageW(field,EM_SETSEL,0,0);
+        SendMessageW(field,WM_CHAR,1,0);
+        DWORD first=0,last=0; SendMessageW(field,EM_GETSEL,(WPARAM)&first,(LPARAM)&last);
+        selectAll=selectAll&&first==0&&last==(DWORD)GetWindowTextLengthW(field);
+        bool numeric=field==delayEdit||field==radiusEdit||field==deadEdit||field==fontEdit;
+        alignmentCorrect=alignmentCorrect&&(GetWindowLongPtrW(field,GWL_STYLE)&(ES_RIGHT|ES_CENTER))==(numeric?ES_CENTER:ES_LEFT);
+    }
+    check(selectAll,"Ctrl+A selects all text including inline card names");
+    check(alignmentCorrect,"numeric fields are centered and text fields are left aligned");
+    bool insetFields=true;
+    for(HWND field:{nameEdit,exeEdit,titleEdit,valueEdit,delayEdit,radiusEdit,deadEdit,fontEdit}) {
+        HWND frame=(HWND)GetPropW(field,L"PieMenu.EditFrame");
+        RECT outer{},inner{};
+        insetFields=insetFields&&frame
+            &&GetWindowRect(frame,&outer)&&GetWindowRect(field,&inner)
+            &&outer.left<inner.left&&outer.top<inner.top&&outer.right>inner.right&&outer.bottom>inner.bottom;
+    }
+    check(insetFields,"native editors stay inside the painted field frames");
+    // Render the actual frame and verify the corner shows the panel while the center is filled.
+    HWND frame=(HWND)GetPropW(valueEdit,L"PieMenu.EditFrame");
+    HDC screen=GetDC(nullptr);
+    HDC frameDc=CreateCompatibleDC(screen);
+    RECT frameBounds{}; GetClientRect(frame,&frameBounds);
+    HBITMAP frameBitmap=CreateCompatibleBitmap(screen,frameBounds.right,frameBounds.bottom);
+    auto oldBitmap=SelectObject(frameDc,frameBitmap);
+    SendMessageW(frame,WM_PRINTCLIENT,(WPARAM)frameDc,PRF_CLIENT);
+    check(GetPixel(frameDc,0,0)==UI_PANEL
+        &&GetPixel(frameDc,frameBounds.right/2,frameBounds.bottom/2)==UI_FIELD,
+        "painted edit frame has a rounded corner and solid interior");
+    SelectObject(frameDc,oldBitmap); DeleteObject(frameBitmap); DeleteDC(frameDc); ReleaseDC(nullptr,screen);
+    loading=true; wstring previousValue=Text(valueEdit);
+    SetText(valueEdit,L"C:\\Users\\example\\Documents\\a-very-long-directory-name\\another-directory\\application.exe");
+    RECT valueBounds; GetClientRect(valueEdit,&valueBounds);
+    LRESULT firstChar=SendMessageW(valueEdit,EM_POSFROMCHAR,0,0);
+    check(GET_X_LPARAM(firstChar)>=0&&GET_X_LPARAM(firstChar)<valueBounds.right,"long path shows its beginning after loading");
+    SetText(valueEdit,previousValue); loading=false;
+    HWND saveButton=GetDlgItem(mainWindow,IDCANCEL); RECT saveBounds; GetClientRect(saveButton,&saveBounds);
+    HDC saveDc=GetDC(saveButton); auto saveFont=SelectObject(saveDc,uiFont); SIZE saveText{};
+    GetTextExtentPoint32W(saveDc,L"Save",4,&saveText); SelectObject(saveDc,saveFont); ReleaseDC(saveButton,saveDc);
+    check(Text(saveButton)==L"Save"&&saveBounds.right==MulDiv(88,GetDpiForWindow(mainWindow),96)&&saveText.cx+MulDiv(45,GetDpiForWindow(mainWindow),96)<=saveBounds.right,"compact Save button fits its icon and label");
     SendMessageW(autoBox,BM_SETCHECK,BST_UNCHECKED,0);
     SendMessageW(autoBox,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(5,14));
     SendMessageW(autoBox,WM_LBUTTONUP,0,MAKELPARAM(5,14));
@@ -1136,6 +1238,23 @@ int SelfTest() {
     HICON resourceIcon=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,32,32,LR_DEFAULTCOLOR);
     check(resourceIcon!=nullptr,"executable includes desktop icon"); if(resourceIcon) DestroyIcon(resourceIcon);
 
+    // Selection changes redraw once; repeated clicks keep the existing frame.
+    RECT previewScreen; GetWindowRect(preview,&previewScreen);
+    MapWindowPoints(nullptr,mainWindow,(POINT*)&previewScreen,2);
+    auto clickLayout=LayoutCards(&config.profiles[editProfile]);
+    double clickScale=LayoutScale(clickLayout,previewScreen);
+    int clickX=(int)((previewScreen.left+previewScreen.right)/2+clickLayout.cards[2].x*clickScale);
+    int clickY=(int)((previewScreen.top+previewScreen.bottom)/2+clickLayout.cards[2].y*clickScale);
+    ValidateRect(preview,nullptr);
+    MainProc(mainWindow,WM_PARENTNOTIFY,WM_LBUTTONDOWN,MAKELPARAM(clickX,clickY));
+    check(editSector==2&&GetUpdateRect(preview,nullptr,FALSE),"clicking another preview item updates selection");
+    ValidateRect(preview,nullptr);
+    MainProc(mainWindow,WM_PARENTNOTIFY,WM_LBUTTONDOWN,MAKELPARAM(clickX,clickY));
+    check(!GetUpdateRect(preview,nullptr,FALSE),"clicking the selected preview item does not repaint");
+    HDC eraseDc=GetDC(preview);
+    check(SendMessageW(preview,WM_ERASEBKGND,(WPARAM)eraseDc,0)==1,"preview skips separate background erasure");
+    ReleaseDC(preview,eraseDc);
+    editSector=0; LoadSector();
     RECT previewBounds; GetClientRect(preview,&previewBounds);
     auto editLayout=LayoutCards(&config.profiles[editProfile]);
     double editScale=LayoutScale(editLayout,previewBounds);
@@ -1154,24 +1273,36 @@ int SelfTest() {
     SetWindowTextW(labelEdit,L"Saved card"); SendMessageW(labelEdit,WM_KEYDOWN,VK_RETURN,0);
     check(!IsWindowVisible(labelEdit)&&config.profiles[editProfile].actions[0].label==L"Saved card","enter keeps card name");
     DestroyWindow(mainWindow); DeleteObject(uiFont); uiFont=nullptr; mainWindow=nullptr;
-    config.profiles[1].actions[0]={L"File",3,L"C:\\example.txt"};
-    config.profiles[1].actions[1]={L"App",4,L"example.exe"};
-    config.profiles[1].actions[2]={L"URL",5,L"https://example.com"};
+    config.profiles[0].actions[0]={L"File",3,L"C:\\example.txt"};
+    config.profiles[0].actions[1]={L"App",4,L"example.exe"};
+    config.profiles[0].actions[2]={L"URL",5,L"https://example.com"};
     check(Save(name),"save separate launch types"); auto launchSettings=Load(name);
-    check(launchSettings.profiles[1].actions[0].kind==3&&launchSettings.profiles[1].actions[1].kind==4&&launchSettings.profiles[1].actions[2].kind==5,"separate launch types roundtrip");
+    check(launchSettings.profiles[0].actions[0].kind==3&&launchSettings.profiles[0].actions[1].kind==4&&launchSettings.profiles[0].actions[2].kind==5,"separate launch types roundtrip");
     WritePrivateProfileStringW(L"General",L"ActionTypes",L"1",name);
-    WritePrivateProfileStringW(L"Profile1.Action1",L"Kind",L"3",name);
-    WritePrivateProfileStringW(L"Profile1.Action2",L"Kind",L"3",name);
+    WritePrivateProfileStringW(L"Profile0.Action1",L"Kind",L"3",name);
+    WritePrivateProfileStringW(L"Profile0.Action2",L"Kind",L"3",name);
     auto migrated=Load(name);
-    check(migrated.profiles[1].actions[0].kind==3&&migrated.profiles[1].actions[1].kind==4&&migrated.profiles[1].actions[2].kind==5,"legacy launch actions migrate");
+    check(migrated.profiles[0].actions[0].kind==3&&migrated.profiles[0].actions[1].kind==4&&migrated.profiles[0].actions[2].kind==5,"legacy launch actions migrate");
     DeleteFileW(name); std::printf("%d failures\n",failures); return failures?1:0;
 }
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int) {
     instance=inst;
-    if(wcsstr(args,L"--self-test")) return SelfTest();
+    EmbeddedFont embeddedFont;
+    if(!embeddedFont.Load(inst)) {
+        MessageBoxW(nullptr,L"Could not load the bundled Roboto Flex font.",L"lk_PieMenu",MB_ICONERROR);
+        return 1;
+    }
     SetThreadUILanguage(MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US));
     Gdiplus::GdiplusStartupInput graphicsInput;
     if(Gdiplus::GdiplusStartup(&graphicsToken,&graphicsInput,nullptr)!=Gdiplus::Ok) return 1;
+    if(wcsstr(args,L"--self-test")) {
+        darkBrush=CreateSolidBrush(UI_ROOT);
+        panelBrush=CreateSolidBrush(UI_PANEL);
+        int result=SelfTest();
+        DeleteObject(panelBrush); DeleteObject(darkBrush);
+        Gdiplus::GdiplusShutdown(graphicsToken);
+        return result;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE mutex=nullptr;
     for(int attempt=0;attempt<40;attempt++) {
@@ -1192,10 +1323,10 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int) {
     WNDCLASSW wc{}; wc.hInstance=inst; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=appIcon; wc.lpszClassName=L"PieMenu.Settings"; wc.lpfnWndProc=MainProc; RegisterClassW(&wc);
     wc.lpszClassName=L"PieMenu.Overlay"; wc.lpfnWndProc=OverlayProc; RegisterClassW(&wc);
     int dpi=(int)GetDpiForSystem(); RECT size{0,0,MulDiv(716,dpi,96),MulDiv(714,dpi,96)};
-    DWORD windowStyle=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VSCROLL;
+    DWORD windowStyle=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VSCROLL|WS_CLIPCHILDREN;
     AdjustWindowRectExForDpi(&size,windowStyle,FALSE,0,dpi);
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    mainWindow=CreateWindowExW(0,L"PieMenu.Settings",L"PieMenu",windowStyle,work.left+10,work.top+10,size.right-size.left,std::min((int)(size.bottom-size.top),(int)(work.bottom-work.top)-20),nullptr,nullptr,inst,nullptr);
+    mainWindow=CreateWindowExW(0,L"PieMenu.Settings",L"lk_PieMenu",windowStyle,work.left+10,work.top+10,size.right-size.left,std::min((int)(size.bottom-size.top),(int)(work.bottom-work.top)-20),nullptr,nullptr,inst,nullptr);
     if(!mainWindow) { CloseHandle(mutex); return 1; }
     BOOL dark=TRUE; DwmSetWindowAttribute(mainWindow,20,&dark,sizeof(dark));
     COLORREF caption=UI_ROOT,textColor=UI_TEXT; DwmSetWindowAttribute(mainWindow,35,&caption,sizeof(caption)); DwmSetWindowAttribute(mainWindow,36,&textColor,sizeof(textColor));
