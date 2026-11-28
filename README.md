@@ -4,7 +4,7 @@ A lightweight native C++ / Win32 radial menu with eight rounded text cards, a tr
 
 ## Installation
 
-Run `build\PieMenu-Setup.exe` for a normal installation. It installs into
+Run `build\lk_PieMenu-Setup-<version>.exe` for a normal installation. It installs into
 `%LOCALAPPDATA%\Programs\PieMenu` without administrator rights, creates a Start
 menu shortcut, and optionally creates a desktop shortcut. Select another folder
 in the installer if needed. Remove **lk_PieMenu** through Windows Settings > Apps >
@@ -60,7 +60,7 @@ Windows x64 is required. The compiler is a development dependency and is not dis
 .\build.ps1 -Installer
 ```
 
-The bootstrap downloads Zig 0.15.2 from the official site, verifies SHA-256, and optionally installs the signed Inno Setup compiler into `tools\inno`. The build checks geometry, shortcuts, application rules, Unicode persistence, mouse side-button recording, release suppression and trigger persistence, then creates `build\PieMenu-Setup.exe`.
+The bootstrap downloads Zig 0.15.2 from the official site, verifies SHA-256, and optionally installs the signed Inno Setup compiler into `tools\inno`. The build checks geometry, shortcuts, application rules, Unicode persistence, mouse side-button recording, release suppression and trigger persistence, then creates `build\lk_PieMenu-Setup-<version>.exe`.
 
 Use `build.ps1 -Installer -Restart` to rebuild and restart the development executable. This stops the running build; close the editor first to save changes.
 
