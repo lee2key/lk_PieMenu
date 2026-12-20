@@ -49,10 +49,22 @@ struct Settings {
     COLORREF bg = RGB(29,32,39), fg = RGB(237,239,244), accent = RGB(69,111,220);
     std::vector<Profile> profiles;
 } config;
+constexpr int MAX_MENUS=6, TAB_HEIGHT=40;
+// The editor keeps the selected menu in config. Other slots hold their own settings.
+std::vector<Settings> menus(1);
+int editMenu=0, activeMenu=0, heldTrigger=-1;
+const Settings& MenuAt(int index) { return index==editMenu?config:menus[index]; }
+int FindMenu(int trigger) {
+    if(!ValidTrigger(trigger)) return -1;
+    for(int i=0;i<(int)menus.size();++i) if(MenuAt(i).trigger==trigger) return i;
+    return -1;
+}
 HINSTANCE instance;
 HWND mainWindow, overlay, profilesBox, nameEdit, exeEdit, titleEdit, excludedBox;
 HWND labelEdit, kindBox, valueEdit, delayEdit, radiusEdit, deadEdit, fontEdit, autoBox, preview;
-HWND triggerButton;
+HWND triggerButton, addMenuButton;
+HWND menuTabs[MAX_MENUS]{};
+void RefreshMenuTabs();
 HWND itemHint1,itemHint2;
 bool recording = false;
 bool tapShift = false;
@@ -76,8 +88,8 @@ ULONG_PTR graphicsToken;
 
 struct Card { wstring label; double x=0,y=0,width=0,height=0; };
 struct CardLayout { std::vector<Card> cards; double half=0, dead=0, compact=1; int font=0; };
-CardLayout LayoutCards(const Profile* profile) {
-    CardLayout layout; layout.font=MulDiv(config.font,96,72);
+CardLayout LayoutCards(const Profile* profile,const Settings& settings=config) {
+    CardLayout layout; layout.font=MulDiv(settings.font,96,72);
     HDC dc=GetDC(nullptr);
     HFONT font=CreateFontW(-layout.font,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
     auto old=SelectObject(dc,font); TEXTMETRICW tm{}; GetTextMetricsW(dc,&tm);
@@ -90,9 +102,9 @@ CardLayout LayoutCards(const Profile* profile) {
     }
     SelectObject(dc,old); DeleteObject(font); ReleaseDC(nullptr,dc);
     // Radius changes card positions only. Font size controls the card dimensions.
-    double compact=1,orbit=config.radius;
+    double compact=1,orbit=settings.radius;
     layout.compact=compact;
-    layout.dead=std::min((double)config.dead,std::max(1.0,orbit-8));
+    layout.dead=std::min((double)settings.dead,std::max(1.0,orbit-8));
     for(size_t i=0;i<layout.cards.size();i++) {
         auto& card=layout.cards[i]; double a=(double)i*PI/4-PI/2;
         card.width*=compact; card.height*=compact;
@@ -133,7 +145,7 @@ int ReadInt(const wstring& path, const wstring& section, const wchar_t* key, int
     try { return std::clamp(std::stoi(Read(path,section,key)),lo,hi); } catch(...) { return fallback; }
 }
 void EnsureGlobal(Settings& s) {
-    for(auto& p:s.profiles) if(p.global) { p.name=L"Global"; p.exe.clear(); p.title.clear(); p.excluded=false; return; }
+    for(auto& p:s.profiles) if(p.global) { p.name=L"Global"; p.exe.clear(); p.title.clear(); return; }
     Profile p; p.name=L"Global"; p.global=true; s.profiles.push_back(p);
 }
 void Defaults() {
@@ -187,27 +199,30 @@ wstring EnglishDefault(const wstring& label) {
     for(const auto& name:names) if(label==name.first) return name.second;
     return label;
 }
-Settings Load(const wstring& path) {
+Settings Load(const wstring& path,int menu=0) {
+    wstring prefix=menu?L"Menu"+std::to_wstring(menu)+L".":L"";
+    wstring general=prefix+L"General";
     Settings s;
-    s.delay=ReadInt(path,L"General",L"Delay",150,50,1500);
-    s.radius=ReadInt(path,L"General",L"Radius",170,60,400);
-    s.dead=ReadInt(path,L"General",L"DeadZone",36,15,90);
-    s.font=ReadInt(path,L"General",L"Font",14,9,28);
-    s.trigger=ReadInt(path,L"General",L"Trigger",MOUSE_BACK,1,MOUSE_FORWARD);
-    if(!ValidTrigger(s.trigger)) s.trigger=MOUSE_BACK;
-    s.bg=(COLORREF)ReadInt(path,L"General",L"Background",(int)s.bg,0,0xffffff);
-    s.fg=(COLORREF)ReadInt(path,L"General",L"Foreground",(int)s.fg,0,0xffffff);
-    s.accent=(COLORREF)ReadInt(path,L"General",L"Accent",(int)s.accent,0,0xffffff);
-    int n=ReadInt(path,L"General",L"Profiles",0,0,101);
+    s.delay=ReadInt(path,general,L"Delay",150,50,1500);
+    s.radius=ReadInt(path,general,L"Radius",170,60,400);
+    s.dead=ReadInt(path,general,L"DeadZone",36,15,90);
+    s.font=ReadInt(path,general,L"Font",14,9,28);
+    s.trigger=ReadInt(path,general,L"Trigger",menu?0:MOUSE_BACK,0,MOUSE_FORWARD);
+    if(s.trigger!=0&&!ValidTrigger(s.trigger)) s.trigger=menu?0:MOUSE_BACK;
+    if(menu==0&&s.trigger==0&&ReadInt(path,L"General",L"Menus",0,0,MAX_MENUS)==0) s.trigger=MOUSE_BACK;
+    s.bg=(COLORREF)ReadInt(path,general,L"Background",(int)s.bg,0,0xffffff);
+    s.fg=(COLORREF)ReadInt(path,general,L"Foreground",(int)s.fg,0,0xffffff);
+    s.accent=(COLORREF)ReadInt(path,general,L"Accent",(int)s.accent,0,0xffffff);
+    int n=ReadInt(path,general,L"Profiles",0,0,101);
     for(int i=0;i<n;i++) {
-        wstring sec=L"Profile"+std::to_wstring(i); Profile p;
+        wstring sec=prefix+L"Profile"+std::to_wstring(i); Profile p;
         p.name=EnglishDefault(Read(path,sec,L"Name",L"Application")); p.exe=Read(path,sec,L"Exe"); p.title=Read(path,sec,L"Title");
         p.excluded=ReadInt(path,sec,L"Excluded",0,0,1)!=0;
         p.global=ReadInt(path,sec,L"Global",0,0,1)!=0;
         for(int j=0;j<8;j++) {
             wstring a=sec+L".Action"+std::to_wstring(j);
             p.actions[j]={EnglishDefault(Read(path,a,L"Label")),ReadInt(path,a,L"Kind",0,0,5),Read(path,a,L"Value")};
-            if(p.actions[j].kind==3&&ReadInt(path,L"General",L"ActionTypes",1,1,2)==1) {
+            if(p.actions[j].kind==3&&ReadInt(path,general,L"ActionTypes",1,1,2)==1) {
                 auto value=Lower(p.actions[j].value);
                 if(value.find(L"://")!=wstring::npos||value.find(L"mailto:")==0) p.actions[j].kind=5;
                 else if(value.size()>=4&&value.substr(value.size()-4)==L".exe") p.actions[j].kind=4;
@@ -218,22 +233,39 @@ Settings Load(const wstring& path) {
     EnsureGlobal(s);
     return s;
 }
+void LoadMenus(const wstring& path) {
+    editMenu=0;
+    config=Load(path);
+    int count=ReadInt(path,L"General",L"Menus",1,1,MAX_MENUS);
+    menus.assign(1,Settings{});
+    for(int i=1;i<count;++i) {
+        Settings next=Load(path,i);
+        if(FindMenu(next.trigger)>=0) next.trigger=0;
+        menus.push_back(std::move(next));
+    }
+}
 bool Save(const wstring& path) {
     // Build a complete UTF-16 INI beside the destination, then replace it atomically.
-    wstring content=L"[General]\r\n";
+    wstring content;
     auto clean=[](wstring s) { for(auto& c:s) if(c==L'\r'||c==L'\n') c=L' '; return s; };
     auto put=[&](const wstring& k,const wstring& v) { content+=k+L"="+clean(v)+L"\r\n"; };
-    put(L"ActionTypes",L"2"); put(L"Version",L"1"); put(L"Delay",std::to_wstring(config.delay)); put(L"Radius",std::to_wstring(config.radius)); put(L"Trigger",std::to_wstring(config.trigger));
-    put(L"DeadZone",std::to_wstring(config.dead)); put(L"Font",std::to_wstring(config.font));
-    put(L"Background",std::to_wstring(config.bg)); put(L"Foreground",std::to_wstring(config.fg)); put(L"Accent",std::to_wstring(config.accent));
-    put(L"Profiles",std::to_wstring(config.profiles.size()));
-    for(size_t i=0;i<config.profiles.size();i++) {
-        auto& p=config.profiles[i]; wstring sec=L"Profile"+std::to_wstring(i);
-        content+=L"\r\n["+sec+L"]\r\n";
-        put(L"Global",p.global?L"1":L"0"); put(L"Name",p.name); put(L"Exe",p.exe); put(L"Title",p.title); put(L"Excluded",p.excluded?L"1":L"0");
-        for(int j=0;j<8;j++) {
-            content+=L"\r\n["+sec+L".Action"+std::to_wstring(j)+L"]\r\n";
-            put(L"Label",p.actions[j].label); put(L"Kind",std::to_wstring(p.actions[j].kind)); put(L"Value",p.actions[j].value);
+    for(int menu=0;menu<(int)menus.size();++menu) {
+        const auto& settings=MenuAt(menu);
+        wstring prefix=menu?L"Menu"+std::to_wstring(menu)+L".":L"";
+        content+=L"["+prefix+L"General]\r\n";
+        if(menu==0) put(L"Menus",std::to_wstring(menus.size()));
+        put(L"ActionTypes",L"2"); put(L"Version",L"1"); put(L"Delay",std::to_wstring(settings.delay)); put(L"Radius",std::to_wstring(settings.radius)); put(L"Trigger",std::to_wstring(settings.trigger));
+        put(L"DeadZone",std::to_wstring(settings.dead)); put(L"Font",std::to_wstring(settings.font));
+        put(L"Background",std::to_wstring(settings.bg)); put(L"Foreground",std::to_wstring(settings.fg)); put(L"Accent",std::to_wstring(settings.accent));
+        put(L"Profiles",std::to_wstring(settings.profiles.size()));
+        for(size_t i=0;i<settings.profiles.size();i++) {
+            auto& p=settings.profiles[i]; wstring sec=prefix+L"Profile"+std::to_wstring(i);
+            content+=L"\r\n["+sec+L"]\r\n";
+            put(L"Global",p.global?L"1":L"0"); put(L"Name",p.name); put(L"Exe",p.exe); put(L"Title",p.title); put(L"Excluded",p.excluded?L"1":L"0");
+            for(int j=0;j<8;j++) {
+                content+=L"\r\n["+sec+L".Action"+std::to_wstring(j)+L"]\r\n";
+                put(L"Label",p.actions[j].label); put(L"Kind",std::to_wstring(p.actions[j].kind)); put(L"Value",p.actions[j].value);
+            }
         }
     }
     wstring tmp=path+L".tmp";
@@ -252,11 +284,11 @@ bool Matches(const Profile& p,const wstring& exe,const wstring& title) {
     if(p.exe.empty()&&p.title.empty()) return false;
     return (p.exe.empty()||Lower(p.exe)==Lower(exe))&&(p.title.empty()||Lower(title).find(Lower(p.title))!=wstring::npos);
 }
-int Match(const wstring& exe,const wstring& title) {
+int Match(const wstring& exe,const wstring& title,const Settings& settings=config) {
     // Exclusions always win; specific title rules precede process-only rules.
     int result=-1, score=-1, fallback=-1;
-    for(size_t i=0;i<config.profiles.size();i++) {
-        const auto& p=config.profiles[i]; if(p.global) { fallback=(int)i; continue; } if(!Matches(p,exe,title)) continue;
+    for(size_t i=0;i<settings.profiles.size();i++) {
+        const auto& p=settings.profiles[i]; if(p.global) { fallback=p.excluded?-2:(int)i; continue; } if(!Matches(p,exe,title)) continue;
         if(p.excluded) return -2;
         int s=(!p.exe.empty()?1:0)+(!p.title.empty()?2:0);
         if(s>score) { result=(int)i; score=s; }
@@ -345,7 +377,8 @@ void ShowPie() {
     SetWindowPos(overlay,HWND_TOPMOST,originalCursor.x,originalCursor.y,1,1,SWP_NOACTIVATE|SWP_NOREDRAW);
     overlayDpi=(int)GetDpiForWindow(overlay);
     int maxRadius=std::max(40,(int)std::min(mi.rcWork.right-mi.rcWork.left,mi.rcWork.bottom-mi.rcWork.top)/2-2);
-    auto layout=LayoutCards(activeProfile>=0?&config.profiles[activeProfile]:nullptr);
+    const auto& settings=MenuAt(activeMenu);
+    auto layout=LayoutCards(activeProfile>=0?&settings.profiles[activeProfile]:nullptr,settings);
     overlayRadius=std::min((int)std::ceil(layout.half*overlayDpi/96.0),maxRadius);
     overlayDead=(int)std::lround(layout.dead*overlayRadius/layout.half);
     center.x=std::clamp(originalCursor.x,mi.rcWork.left+overlayRadius,mi.rcWork.right-overlayRadius);
@@ -356,6 +389,7 @@ void ShowPie() {
     InvalidateRect(overlay,nullptr,FALSE); SetTimer(mainWindow,2,16,nullptr);
 }
 wstring TriggerName(int trigger) {
+    if(trigger==0) return L"Unassigned";
     if(trigger==MOUSE_BACK) return L"Mouse 4 (Back)";
     if(trigger==MOUSE_FORWARD) return L"Mouse 5 (Forward)";
     if(trigger==0x29) return L"Backtick (~)";
@@ -381,17 +415,17 @@ INPUT MouseButton(int trigger,bool up=false) {
     i.mi.mouseData=trigger==MOUSE_BACK?XBUTTON1:XBUTTON2; i.mi.dwExtraInfo=INPUT_TAG; return i;
 }
 void ReplayTap() {
-    if(IsMouseTrigger(config.trigger)) { INPUT tap[]={MouseButton(config.trigger),MouseButton(config.trigger,true)}; SendInput(2,tap,sizeof(INPUT)); return; }
+    if(IsMouseTrigger(heldTrigger)) { INPUT tap[]={MouseButton(heldTrigger),MouseButton(heldTrigger,true)}; SendInput(2,tap,sizeof(INPUT)); return; }
     std::vector<INPUT> inputs; std::vector<WORD> shifts;
     for(WORD key:{VK_LSHIFT,VK_RSHIFT}) if(GetAsyncKeyState(key)&0x8000) shifts.push_back(key);
     if(tapShift&&shifts.empty()) inputs.push_back(Key(VK_LSHIFT));
     if(!tapShift) for(WORD key:shifts) inputs.push_back(Key(key,true));
-    inputs.push_back(Key((WORD)config.trigger,false,true)); inputs.push_back(Key((WORD)config.trigger,true,true));
+    inputs.push_back(Key((WORD)heldTrigger,false,true)); inputs.push_back(Key((WORD)heldTrigger,true,true));
     if(tapShift&&shifts.empty()) inputs.push_back(Key(VK_LSHIFT,true));
     if(!tapShift) for(WORD key:shifts) inputs.push_back(Key(key));
     SendInput((UINT)inputs.size(),inputs.data(),sizeof(INPUT));
 }
-bool BeginHold() {
+bool BeginHold(int menu,int trigger) {
     if(paused||IsWindowVisible(mainWindow)||(GetAsyncKeyState(VK_CONTROL)&0x8000)||(GetAsyncKeyState(VK_MENU)&0x8000)||(GetAsyncKeyState(VK_LWIN)&0x8000)||(GetAsyncKeyState(VK_RWIN)&0x8000)) return false;
     target=GetForegroundWindow();
     DWORD pid=0; GetWindowThreadProcessId(target,&pid); wchar_t path[32768]{}; DWORD length=32768;
@@ -399,15 +433,37 @@ bool BeginHold() {
     if(!process) return false;
     bool queried=QueryFullProcessImageNameW(process,0,path,&length)!=0; CloseHandle(process); if(!queried) return false;
     wstring exe=path; auto slash=exe.find_last_of(L"\\/"); if(slash!=wstring::npos) exe=exe.substr(slash+1);
-    wchar_t title[2048]; GetWindowTextW(target,title,2048); activeProfile=Match(exe,title); if(activeProfile==-2) return false;
-    held=true; cancelled=false; tapShift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0; GetCursorPos(&originalCursor); SetTimer(mainWindow,1,config.delay,nullptr); return true;
+    wchar_t title[2048]; GetWindowTextW(target,title,2048); const auto& settings=MenuAt(menu); activeProfile=Match(exe,title,settings); if(activeProfile==-2) return false;
+    activeMenu=menu; heldTrigger=trigger; held=true; cancelled=false; tapShift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0; GetCursorPos(&originalCursor); SetTimer(mainWindow,1,settings.delay,nullptr); return true;
 }
 void EndHold() {
     KillTimer(mainWindow,1); held=false;
     if(visible) {
         POINT p; GetCursorPos(&p); int s=Sector(p.x-center.x,p.y-center.y,overlayDead); HidePie();
-        if(!cancelled&&s>=0&&activeProfile>=0) { pendingAction=config.profiles[activeProfile].actions[s]; PostMessageW(mainWindow,RUN_ACTION,0,0); }
+        if(!cancelled&&s>=0&&activeProfile>=0) { pendingAction=MenuAt(activeMenu).profiles[activeProfile].actions[s]; PostMessageW(mainWindow,RUN_ACTION,0,0); }
     } else if(!cancelled&&GetForegroundWindow()==target) ReplayTap();
+}
+void RecordTrigger(int code,bool assign) {
+    recording=false;
+    captureRelease=code;
+    int existing=FindMenu(code);
+    if(assign&&ValidTrigger(code)) {
+        if(existing<0||existing==editMenu) { config.trigger=code; dirty=true; }
+        else Balloon(L"That activation button is already assigned to another tab.");
+    }
+    UpdateTriggerLabel();
+    RefreshMenuTabs();
+}
+bool HandleTrigger(int code,bool down) {
+    if(held&&code==heldTrigger) {
+        if(!down) EndHold();
+        return true;
+    }
+    if(!held&&down) {
+        int menu=FindMenu(code);
+        if(menu>=0) return BeginHold(menu,code);
+    }
+    return false;
 }
 LRESULT CALLBACK Keyboard(int code,WPARAM message,LPARAM data) {
     if(code<0) return CallNextHookEx(hook,code,message,data);
@@ -418,13 +474,10 @@ LRESULT CALLBACK Keyboard(int code,WPARAM message,LPARAM data) {
     if(physicalCode==captureRelease) { if(!down) captureRelease=-1; return 1; }
     if(recording&&down) {
         if(k.vkCode==VK_LSHIFT||k.vkCode==VK_RSHIFT||k.vkCode==VK_LCONTROL||k.vkCode==VK_RCONTROL||k.vkCode==VK_LMENU||k.vkCode==VK_RMENU||k.vkCode==VK_LWIN||k.vkCode==VK_RWIN) return CallNextHookEx(hook,code,message,data);
-        if(k.vkCode!=VK_ESCAPE&&k.scanCode) { config.trigger=physicalCode; dirty=true; }
-        recording=false; captureRelease=physicalCode; UpdateTriggerLabel(); return 1;
+        RecordTrigger(physicalCode,k.vkCode!=VK_ESCAPE&&k.scanCode!=0);
+        return 1;
     }
-    if(physicalCode==config.trigger) {
-        if(down&&!held&&BeginHold()) return 1;
-        if(held) { if(!down) EndHold(); return 1; }
-    }
+    if(HandleTrigger(physicalCode,down)) return 1;
     if(held&&down) {
         // Preserve normal typing order when another key follows a short tap.
         if(!visible&&!cancelled&&k.vkCode!=VK_ESCAPE&&GetForegroundWindow()==target) {
@@ -445,11 +498,8 @@ LRESULT CALLBACK Mouse(int code,WPARAM message,LPARAM data) {
     int button=SideButtonCode(message,m.mouseData); if(button<0) return CallNextHookEx(mouseHook,code,message,data);
     bool down=message==WM_XBUTTONDOWN;
     if(button==captureRelease) { if(!down) captureRelease=-1; return 1; }
-    if(recording&&down) { config.trigger=button; recording=false; captureRelease=button; dirty=true; UpdateTriggerLabel(); return 1; }
-    if(button==config.trigger) {
-        if(down&&!held&&BeginHold()) return 1;
-        if(held) { if(!down) EndHold(); return 1; }
-    }
+    if(recording&&down) { RecordTrigger(button,true); return 1; }
+    if(HandleTrigger(button,down)) return 1;
     return CallNextHookEx(mouseHook,code,message,data);
 }
 void RoundedCard(Gdiplus::GraphicsPath& path,float x,float y,float w,float h,float radius) {
@@ -457,8 +507,8 @@ void RoundedCard(Gdiplus::GraphicsPath& path,float x,float y,float w,float h,flo
     path.AddArc(x,y,d,d,180.0f,90.0f); path.AddArc(x+w-d,y,d,d,270.0f,90.0f);
     path.AddArc(x+w-d,y+h-d,d,d,0.0f,90.0f); path.AddArc(x,y+h-d,d,d,90.0f,90.0f); path.CloseFigure();
 }
-void PaintPie(HDC dc,RECT rect,int chosen,const Profile* profile,bool isPreview=false) {
-    const auto layout=LayoutCards(profile); double scale=LayoutScale(layout,rect);
+void PaintPie(HDC dc,RECT rect,int chosen,const Profile* profile,bool isPreview=false,const Settings& settings=config) {
+    const auto layout=LayoutCards(profile,settings); double scale=LayoutScale(layout,rect);
     double cx=(rect.left+rect.right)/2.0,cy=(rect.top+rect.bottom)/2.0;
     auto color=[](COLORREF c) { return Gdiplus::Color(255,GetRValue(c),GetGValue(c),GetBValue(c)); };
     {
@@ -467,19 +517,19 @@ void PaintPie(HDC dc,RECT rect,int chosen,const Profile* profile,bool isPreview=
             const auto& c=layout.cards[i]; float x=(float)(cx+(c.x-c.width/2)*scale),y=(float)(cy+(c.y-c.height/2)*scale);
             float w=(float)(c.width*scale),h=(float)(c.height*scale),corner=(float)(std::min(16.0,c.height*.34)*scale);
             Gdiplus::GraphicsPath path; RoundedCard(path,x,y,w,h,corner);
-            COLORREF fill=config.bg;
-            if((int)i==chosen&&profile) fill=RGB((GetRValue(config.bg)*4+GetRValue(config.accent))/5,(GetGValue(config.bg)*4+GetGValue(config.accent))/5,(GetBValue(config.bg)*4+GetBValue(config.accent))/5);
+            COLORREF fill=settings.bg;
+            if((int)i==chosen&&profile) fill=RGB((GetRValue(settings.bg)*4+GetRValue(settings.accent))/5,(GetGValue(settings.bg)*4+GetGValue(settings.accent))/5,(GetBValue(settings.bg)*4+GetBValue(settings.accent))/5);
             Gdiplus::SolidBrush brush(color(fill)); g.FillPath(&brush,&path);
-            if((int)i==chosen&&profile) { Gdiplus::Pen border(color(config.accent),(float)std::max(1.0,2*scale)); g.DrawPath(&border,&path); }
+            if((int)i==chosen&&profile) { Gdiplus::Pen border(color(settings.accent),(float)std::max(1.0,2*scale)); g.DrawPath(&border,&path); }
         }
         float radius=(float)(layout.dead*scale);
         Gdiplus::Pen track(Gdiplus::Color(255,72,73,80),(float)(7*scale*layout.compact));
-        Gdiplus::Pen ring(color(config.accent),(float)(4*scale*layout.compact));
+        Gdiplus::Pen ring(color(settings.accent),(float)(4*scale*layout.compact));
         g.DrawEllipse(&track,(float)cx-radius,(float)cy-radius,radius*2,radius*2);
         g.DrawEllipse(&ring,(float)cx-radius,(float)cy-radius,radius*2,radius*2);
     }
     HFONT font=CreateFontW(-std::max(1,(int)std::lround(layout.font*scale)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
-    auto old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,config.fg);
+    auto old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,settings.fg);
     for(const auto& c:layout.cards) {
         RECT text{(LONG)std::lround(cx+(c.x-c.width/2+11*layout.compact)*scale),(LONG)std::lround(cy+(c.y-c.height/2)*scale),
             (LONG)std::lround(cx+(c.x+c.width/2-11*layout.compact)*scale),(LONG)std::lround(cy+(c.y+c.height/2)*scale)};
@@ -495,8 +545,9 @@ LRESULT CALLBACK OverlayProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps); RECT r; GetClientRect(h,&r);
         HDC mem=CreateCompatibleDC(dc); HBITMAP bmp=CreateCompatibleBitmap(dc,r.right,r.bottom); HGDIOBJ old=SelectObject(mem,bmp);
         HBRUSH key=CreateSolidBrush(RGB(1,2,3)); FillRect(mem,&r,key); DeleteObject(key);
-        const Profile* p=activeProfile>=0?&config.profiles[activeProfile]:nullptr;
-        PaintPie(mem,r,selected,p);
+        const auto& settings=held&&!cancelled?MenuAt(activeMenu):config;
+        const Profile* p=held&&!cancelled&&activeProfile>=0?&settings.profiles[activeProfile]:nullptr;
+        PaintPie(mem,r,selected,p,false,settings);
         BitBlt(dc,0,0,r.right,r.bottom,mem,0,0,SRCCOPY); SelectObject(mem,old); DeleteObject(bmp); DeleteDC(mem); EndPaint(h,&ps); return 0;
     }
     return DefWindowProcW(h,m,w,l);
@@ -504,7 +555,7 @@ LRESULT CALLBACK OverlayProc(HWND h,UINT m,WPARAM w,LPARAM l) {
 
 enum { ID_PROFILES=100,ID_ADD,ID_REMOVE,ID_NAME,ID_EXE,ID_TITLE,ID_EXCLUDED,ID_LABEL,ID_KIND,ID_VALUE,
     ID_EXPORT,ID_IMPORT,ID_AUTO,ID_BG,ID_FG,ID_ACCENT,ID_DELAY,ID_RADIUS,ID_DEAD,ID_FONT,ID_PREVIEW,ID_ELEVATE,ID_TRIGGER,
-    ID_APPLICATION_GROUP,ID_ITEM_GROUP,ID_TRIGGER_GROUP,ID_GENERAL_GROUP,ID_PREVIEW_GROUP };
+    ID_APPLICATION_GROUP,ID_ITEM_GROUP,ID_TRIGGER_GROUP,ID_GENERAL_GROUP,ID_PREVIEW_GROUP,ID_MENU_PLUS,ID_MENU_TAB,ID_MENU_CLOSE=ID_MENU_TAB+MAX_MENUS };
 Gdiplus::Color UiColor(COLORREF c) { return Gdiplus::Color(255,GetRValue(c),GetGValue(c),GetBValue(c)); }
 void FillRounded(HDC dc,const RECT& rect,COLORREF fill,COLORREF border,int radius=UI_CORNER_RADIUS) {
     Gdiplus::Graphics g(dc); g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -655,29 +706,104 @@ void PaintButtonIcon(HDC dc,UINT id,float x,float y,float size) {
         line(.33f,.9f,.33f,.6f); line(.33f,.6f,.72f,.6f); line(.72f,.6f,.72f,.9f);
     }
 }
-void PaintButton(const DRAWITEMSTRUCT& input) {
+RECT TabCloseRect(HWND tab,RECT bounds) {
+    bounds.left=bounds.right-MulDiv(22,GetDpiForWindow(tab),96);
+    return bounds;
+}
+LRESULT CALLBACK MenuTabProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
+    RECT bounds{}; GetClientRect(h,&bounds);
+    POINT point{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+    RECT close=TabCloseRect(h,bounds);
+    bool over=menus.size()>1&&PtInRect(&close,point);
+    if(message==WM_MOUSEMOVE||message==WM_MOUSELEAVE) {
+        bool hover=message==WM_MOUSEMOVE&&over;
+        if(hover!=(GetPropW(h,L"PieMenu.CloseHover")!=nullptr)) {
+            if(hover) SetPropW(h,L"PieMenu.CloseHover",(HANDLE)1);
+            else RemovePropW(h,L"PieMenu.CloseHover");
+            InvalidateRect(h,nullptr,FALSE);
+        }
+    }
+    if((message==WM_LBUTTONDOWN||message==WM_LBUTTONDBLCLK)&&over) {
+        SetFocus(h);
+        SetCapture(h);
+        SetPropW(h,L"PieMenu.ClosePress",(HANDLE)1);
+        InvalidateRect(h,nullptr,FALSE);
+        return 0;
+    }
+    if(message==WM_LBUTTONUP&&RemovePropW(h,L"PieMenu.ClosePress")) {
+        ReleaseCapture();
+        InvalidateRect(h,nullptr,FALSE);
+        if(over) PostMessageW(mainWindow,WM_COMMAND,MAKEWPARAM(ID_MENU_CLOSE+GetDlgCtrlID(h)-ID_MENU_TAB,BN_CLICKED),(LPARAM)h);
+        return 0;
+    }
+    if(message==WM_KEYDOWN&&w==VK_DELETE&&menus.size()>1) {
+        if(!(l&(1L<<30))) PostMessageW(mainWindow,WM_COMMAND,MAKEWPARAM(ID_MENU_CLOSE+GetDlgCtrlID(h)-ID_MENU_TAB,BN_CLICKED),(LPARAM)h);
+        return 0;
+    }
+    if(message==WM_CAPTURECHANGED&&RemovePropW(h,L"PieMenu.ClosePress")) InvalidateRect(h,nullptr,FALSE);
+    if(message==WM_NCDESTROY) {
+        RemovePropW(h,L"PieMenu.CloseHover");
+        RemovePropW(h,L"PieMenu.ClosePress");
+    }
+    return DefSubclassProc(h,message,w,l);
+}
+void PaintButton(const DRAWITEMSTRUCT& input,bool confirmation=false) {
     PaintBuffer buffer(input.hDC,input.rcItem); DRAWITEMSTRUCT d=input; d.hDC=buffer.Get();
     FillRect(d.hDC,&d.rcItem,InPanel(d.hwndItem)?panelBrush:darkBrush);
     POINT cursor; GetCursorPos(&cursor); ScreenToClient(d.hwndItem,&cursor);
     bool hover=PtInRect(&d.rcItem,cursor)!=0,selected=(d.itemState&ODS_SELECTED)!=0;
-    COLORREF fill=d.CtlID==IDCANCEL?UI_BLUE:RGB(80,80,80);
-    if(hover) fill=d.CtlID==IDCANCEL?RGB(83,130,196):RGB(96,96,96);
+    bool tab=d.CtlID>=ID_MENU_TAB&&d.CtlID<ID_MENU_CLOSE;
+    bool close=tab&&menus.size()>1;
+    RECT closeBounds=TabCloseRect(d.hwndItem,d.rcItem);
+    bool closeHover=close&&hover&&PtInRect(&closeBounds,cursor);
+    bool highlighted=confirmation?d.CtlID==IDYES:d.CtlID==IDCANCEL||d.CtlID==(UINT)(ID_MENU_TAB+editMenu);
+    COLORREF fill=highlighted?UI_BLUE:RGB(80,80,80);
+    if(hover&&!closeHover) fill=highlighted?RGB(83,130,196):RGB(96,96,96);
     if(selected) fill=RGB(62,94,140);
     FillRounded(d.hDC,d.rcItem,fill,(d.itemState&ODS_FOCUS)?RGB(140,170,210):fill);
+    if(close||d.CtlID==ID_MENU_PLUS) {
+        Gdiplus::Graphics graphics(d.hDC);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        float scale=GetDpiForWindow(d.hwndItem)/96.0f;
+        bool pressed=close&&GetPropW(d.hwndItem,L"PieMenu.ClosePress")!=nullptr;
+        Gdiplus::Color color=pressed&&closeHover?Gdiplus::Color(255,255,155,145):
+            closeHover?Gdiplus::Color(255,255,255,255):close?Gdiplus::Color(255,198,198,198):UiColor(UI_TEXT);
+        Gdiplus::Pen pen(color,(closeHover?1.8f:1.35f)*scale);
+        const RECT& glyph=close?closeBounds:d.rcItem;
+        float x=(glyph.left+glyph.right)*0.5f;
+        float y=(glyph.top+glyph.bottom)*0.5f;
+        float half=3.5f*scale;
+        if(close) {
+            graphics.DrawLine(&pen,x-half,y-half,x+half,y+half);
+            graphics.DrawLine(&pen,x-half,y+half,x+half,y-half);
+        } else {
+            graphics.DrawLine(&pen,x-half,y,x+half,y);
+            graphics.DrawLine(&pen,x,y-half,x,y+half);
+            return;
+        }
+    }
     auto old=SelectObject(d.hDC,uiFont); SetBkMode(d.hDC,TRANSPARENT); SetTextColor(d.hDC,UI_TEXT);
     if(d.CtlID==ID_BG||d.CtlID==ID_FG||d.CtlID==ID_ACCENT) {
         RECT swatch=d.rcItem; int inset=MulDiv(5,(int)GetDpiForWindow(mainWindow),96); InflateRect(&swatch,-inset,-inset);
         COLORREF color=d.CtlID==ID_BG?config.bg:d.CtlID==ID_FG?config.fg:config.accent; FillRounded(d.hDC,swatch,color,color);
     } else {
         auto title=Text(d.hwndItem); RECT r=d.rcItem;
-        if(HasButtonIcon(d.CtlID)) {
+        if(tab) {
+            int dpi=GetDpiForWindow(d.hwndItem);
+            if(menus.size()>1) r.right-=MulDiv(22,dpi,96);
+            OffsetRect(&r,0,-MulDiv(1,dpi,96));
+        }
+        UINT align=DT_CENTER;
+        UINT iconId=confirmation?(d.CtlID==IDYES?ID_REMOVE:0):d.CtlID;
+        if(HasButtonIcon(iconId)) {
             int dpi=GetDpiForWindow(d.hwndItem), icon=MulDiv(14,dpi,96),gap=MulDiv(7,dpi,96);
             SIZE textSize{}; GetTextExtentPoint32W(d.hDC,title.c_str(),(int)title.size(),&textSize);
             int left=r.left+((r.right-r.left)-icon-gap-textSize.cx)/2;
-            PaintButtonIcon(d.hDC,d.CtlID,(float)left,(float)(r.top+(r.bottom-r.top-icon)/2),(float)icon);
-            r.left=left+icon+gap; r.right=r.left+textSize.cx;
+            PaintButtonIcon(d.hDC,iconId,(float)left,(float)(r.top+(r.bottom-r.top-icon)/2),(float)icon);
+            r.left=left+icon+gap;
+            align=DT_LEFT;
         }
-        DrawTextW(d.hDC,title.c_str(),-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        DrawTextW(d.hDC,title.c_str(),-1,&r,align|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
     }
     SelectObject(d.hDC,old);
 }
@@ -771,7 +897,8 @@ void LoadSector() {
 void LoadProfile() {
     loading=true; Profile p; if(editProfile>=0) p=config.profiles[editProfile];
     SetText(nameEdit,p.name); SetText(exeEdit,p.exe); SetText(titleEdit,p.title); SendMessageW(excludedBox,BM_SETCHECK,p.excluded?BST_CHECKED:BST_UNCHECKED,0);
-    for(HWND control:{nameEdit,exeEdit,titleEdit,excludedBox,GetDlgItem(mainWindow,ID_REMOVE)}) EnableWindow(control,editProfile>=0&&!p.global);
+    for(HWND control:{nameEdit,exeEdit,titleEdit,GetDlgItem(mainWindow,ID_REMOVE)}) EnableWindow(control,editProfile>=0&&!p.global);
+    EnableWindow(excludedBox,editProfile>=0);
     loading=false; InvalidateRect(preview,nullptr,FALSE); LoadSector();
 }
 void RefreshProfiles() {
@@ -791,8 +918,8 @@ void ReadGeneral() {
     config.delay=Number(delayEdit,50,1500,150); config.radius=Number(radiusEdit,60,400,170);
     config.dead=Number(deadEdit,15,90,36); config.font=Number(fontEdit,9,28,14);
 }
-bool Validate() {
-    for(auto& p:config.profiles) {
+bool Validate(const Settings& settings) {
+    for(auto& p:settings.profiles) {
         if(!p.global&&p.exe.empty()&&p.title.empty()) { MessageBoxW(mainWindow,L"Enter an executable name or window title for each application.",L"PieMenu",MB_ICONWARNING); return false; }
         if(p.excluded) continue;
         for(auto& a:p.actions) {
@@ -802,8 +929,12 @@ bool Validate() {
     }
     return true;
 }
+bool ValidateMenus() {
+    for(int i=0;i<(int)menus.size();++i) if(!Validate(MenuAt(i))) return false;
+    return true;
+}
 bool SaveSettings() {
-    ReadGeneral(); if(!Validate()) return false;
+    ReadGeneral(); if(!ValidateMenus()) return false;
     if(!Save(configPath)) { MessageBoxW(mainWindow,L"Could not save settings.",L"PieMenu",MB_ICONERROR); return false; }
     if(!SetAutoStart(SendMessageW(autoBox,BM_GETCHECK,0,0)==BST_CHECKED)) { MessageBoxW(mainWindow,L"Settings saved, but startup could not be updated.",L"PieMenu",MB_ICONWARNING); return false; }
     dirty=false; LoadGeneral(); return true;
@@ -867,67 +998,162 @@ LRESULT CALLBACK PreviewEditProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_
     }
     return DefSubclassProc(h,m,w,l);
 }
+void RefreshMenuTabs() {
+    if(!IsWindow(addMenuButton)) return;
+    for(int i=0;i<MAX_MENUS;++i) {
+        if(i<(int)menus.size()) {
+            int trigger=MenuAt(i).trigger;
+            wstring title=trigger==MOUSE_BACK?L"Mouse 4":trigger==MOUSE_FORWARD?L"Mouse 5":TriggerName(trigger);
+            if(!trigger) title=L"Menu "+std::to_wstring(i+1);
+            SetText(menuTabs[i],title);
+            InvalidateRect(menuTabs[i],nullptr,FALSE);
+            ShowWindow(menuTabs[i],SW_SHOW);
+        } else ShowWindow(menuTabs[i],SW_HIDE);
+    }
+    RECT r{}; GetWindowRect(addMenuButton,&r);
+    POINT pos{r.left,r.top}; ScreenToClient(mainWindow,&pos);
+    int x=MulDiv(12+100*(int)menus.size(),GetDpiForWindow(mainWindow),96);
+    SetWindowPos(addMenuButton,nullptr,x,pos.y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE);
+    ShowWindow(addMenuButton,menus.size()<MAX_MENUS?SW_SHOW:SW_HIDE);
+}
+void LoadMenuEditor() {
+    bool startup=SendMessageW(autoBox,BM_GETCHECK,0,0)==BST_CHECKED;
+    ShowWindow(labelEdit,SW_HIDE);
+    recording=false;
+    editProfile=0; editSector=0;
+    LoadGeneral();
+    SendMessageW(autoBox,BM_SETCHECK,startup?BST_CHECKED:BST_UNCHECKED,0);
+    RefreshProfiles();
+    RefreshMenuTabs();
+    InvalidateRect(mainWindow,nullptr,FALSE);
+}
+void SelectMenu(int index) {
+    if(index==editMenu||index<0||index>=(int)menus.size()) return;
+    ReadGeneral();
+    menus[editMenu]=std::move(config);
+    config=std::move(menus[index]);
+    editMenu=index;
+    LoadMenuEditor();
+}
 void CreateEditor() {
     editorPanels.clear();
     uiFont=CreateFontW(-MulDiv(11,(int)GetDpiForWindow(mainWindow),72),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,UI_FONT_FACE);
-    Group(L"PieMenu Button",12,12,340,76,ID_TRIGGER_GROUP);
-    Group(L"Application",12,100,340,274,ID_APPLICATION_GROUP);
-    Group(L"Item",364,360,340,302,ID_ITEM_GROUP);
-    Group(L"General",12,386,340,276,ID_GENERAL_GROUP);
-    Group(L"Preview",364,12,340,336,ID_PREVIEW_GROUP);
-    Parameter(L"Application",28,140,100);
-    profilesBox=Control(L"COMBOBOX",L"",140,140,196,240,ID_PROFILES,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP);
+    for(int i=0;i<MAX_MENUS;++i) {
+        menuTabs[i]=Control(L"BUTTON",L"",12+100*i,12,94,28,ID_MENU_TAB+i,WS_TABSTOP|WS_CLIPSIBLINGS);
+        SetWindowSubclass(menuTabs[i],MenuTabProc,10,0);
+    }
+    addMenuButton=Control(L"BUTTON",L"+",112,12,32,28,ID_MENU_PLUS,WS_TABSTOP);
+    Group(L"PieMenu Button",12,12+TAB_HEIGHT,340,76,ID_TRIGGER_GROUP);
+    Group(L"Application",12,100+TAB_HEIGHT,340,274,ID_APPLICATION_GROUP);
+    Group(L"Item",364,360+TAB_HEIGHT,340,302,ID_ITEM_GROUP);
+    Group(L"General",12,386+TAB_HEIGHT,340,276,ID_GENERAL_GROUP);
+    Group(L"Preview",364,12+TAB_HEIGHT,340,336,ID_PREVIEW_GROUP);
+    Parameter(L"Application",28,140+TAB_HEIGHT,100);
+    profilesBox=Control(L"COMBOBOX",L"",140,140+TAB_HEIGHT,196,240,ID_PROFILES,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP);
     SendMessageW(profilesBox,CB_SETMINVISIBLE,10,0);
-    Parameter(L"Name",28,178,100); nameEdit=Edit(140,178,196,ID_NAME);
-    Parameter(L"Executable",28,216,100); exeEdit=Edit(140,216,196,ID_EXE);
-    Parameter(L"Window Title",28,254,100); titleEdit=Edit(140,254,196,ID_TITLE);
-    excludedBox=Control(L"BUTTON",L"Disable Menu",140,292,196,28,ID_EXCLUDED,BS_AUTOCHECKBOX|WS_TABSTOP);
-    Button(L"Add",174,328,68,ID_ADD); Button(L"Delete",254,328,82,ID_REMOVE);
-    Parameter(L"Button",28,50,100);
-    triggerButton=Control(L"BUTTON",L"PieMenu Button",140,50,196,26,ID_TRIGGER,WS_TABSTOP);
-    preview=Control(L"STATIC",L"",384,42,300,300,ID_PREVIEW,SS_OWNERDRAW|SS_NOTIFY);
+    Parameter(L"Name",28,178+TAB_HEIGHT,100); nameEdit=Edit(140,178+TAB_HEIGHT,196,ID_NAME);
+    Parameter(L"Executable",28,216+TAB_HEIGHT,100); exeEdit=Edit(140,216+TAB_HEIGHT,196,ID_EXE);
+    Parameter(L"Window Title",28,254+TAB_HEIGHT,100); titleEdit=Edit(140,254+TAB_HEIGHT,196,ID_TITLE);
+    excludedBox=Control(L"BUTTON",L"Disable Menu",140,292+TAB_HEIGHT,196,28,ID_EXCLUDED,BS_AUTOCHECKBOX|WS_TABSTOP);
+    Button(L"Add",174,328+TAB_HEIGHT,68,ID_ADD); Button(L"Delete",254,328+TAB_HEIGHT,82,ID_REMOVE);
+    Parameter(L"Button",28,50+TAB_HEIGHT,100);
+    triggerButton=Control(L"BUTTON",L"PieMenu Button",140,50+TAB_HEIGHT,196,26,ID_TRIGGER,WS_TABSTOP);
+    preview=Control(L"STATIC",L"",384,42+TAB_HEIGHT,300,300,ID_PREVIEW,SS_OWNERDRAW|SS_NOTIFY);
     labelEdit=Edit(0,0,100,ID_LABEL); ShowWindow(labelEdit,SW_HIDE);
     SendMessageW(labelEdit,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
     SetWindowSubclass(labelEdit,InlineLabelProc,6,0);
     SetWindowSubclass(preview,PreviewEditProc,7,0);
-    Parameter(L"Action",376,396,100); kindBox=Control(L"COMBOBOX",L"",488,396,196,180,ID_KIND,CBS_DROPDOWNLIST|WS_TABSTOP);
+    Parameter(L"Action",376,396+TAB_HEIGHT,100); kindBox=Control(L"COMBOBOX",L"",488,396+TAB_HEIGHT,196,180,ID_KIND,CBS_DROPDOWNLIST|WS_TABSTOP);
     for(const wchar_t* t:{L"Empty",L"Keyboard Shortcut",L"Type Text",L"Open File",L"Run App",L"Open URL"}) SendMessageW(kindBox,CB_ADDSTRING,0,(LPARAM)t);
-    Parameter(L"Value",376,434,100); valueEdit=Edit(488,434,196,ID_VALUE);
-    itemHint1=Control(L"STATIC",L"",488,472,196,22,0); itemHint2=Control(L"STATIC",L"",488,506,196,22,0);
-    Parameter(L"Hold Delay (ms)",24,422,120); delayEdit=Edit(156,422,180,ID_DELAY);
-    Parameter(L"Radius (px)",24,460,120); radiusEdit=Edit(156,460,180,ID_RADIUS);
-    Parameter(L"Cancel Radius (px)",24,498,120); deadEdit=Edit(156,498,180,ID_DEAD);
-    Parameter(L"Text Size (pt)",24,536,120); fontEdit=Edit(156,536,180,ID_FONT);
-    Parameter(L"BG / Text / Accent",24,574,120);
-    Button(L"Background",156,574,52,ID_BG); Button(L"Text",220,574,52,ID_FG); Button(L"Highlight",284,574,52,ID_ACCENT);
-    autoBox=Control(L"BUTTON",L"Run on Startup",156,614,180,28,ID_AUTO,BS_AUTOCHECKBOX|WS_TABSTOP);
-    Button(L"Import",12,674,100,ID_IMPORT); Button(L"Export",124,674,100,ID_EXPORT);
-    Button(L"Save",616,674,88,IDCANCEL);
-    LoadGeneral(); RefreshProfiles();
+    Parameter(L"Value",376,434+TAB_HEIGHT,100); valueEdit=Edit(488,434+TAB_HEIGHT,196,ID_VALUE);
+    itemHint1=Control(L"STATIC",L"",488,472+TAB_HEIGHT,196,22,0); itemHint2=Control(L"STATIC",L"",488,506+TAB_HEIGHT,196,22,0);
+    Parameter(L"Hold Delay (ms)",24,422+TAB_HEIGHT,120); delayEdit=Edit(156,422+TAB_HEIGHT,180,ID_DELAY);
+    Parameter(L"Radius (px)",24,460+TAB_HEIGHT,120); radiusEdit=Edit(156,460+TAB_HEIGHT,180,ID_RADIUS);
+    Parameter(L"Cancel Radius (px)",24,498+TAB_HEIGHT,120); deadEdit=Edit(156,498+TAB_HEIGHT,180,ID_DEAD);
+    Parameter(L"Text Size (pt)",24,536+TAB_HEIGHT,120); fontEdit=Edit(156,536+TAB_HEIGHT,180,ID_FONT);
+    Parameter(L"BG / Text / Accent",24,574+TAB_HEIGHT,120);
+    Button(L"Background",156,574+TAB_HEIGHT,52,ID_BG); Button(L"Text",220,574+TAB_HEIGHT,52,ID_FG); Button(L"Highlight",284,574+TAB_HEIGHT,52,ID_ACCENT);
+    autoBox=Control(L"BUTTON",L"Run on Startup",156,614+TAB_HEIGHT,180,28,ID_AUTO,BS_AUTOCHECKBOX|WS_TABSTOP);
+    Button(L"Import",12,674+TAB_HEIGHT,112,ID_IMPORT); Button(L"Export",136,674+TAB_HEIGHT,112,ID_EXPORT);
+    Button(L"Save",616,674+TAB_HEIGHT,88,IDCANCEL);
+    LoadGeneral(); RefreshProfiles(); RefreshMenuTabs();
 }
 void AddTray() {
     tray={}; tray.cbSize=sizeof(tray); tray.hWnd=mainWindow; tray.uID=1; tray.uCallbackMessage=TRAY;
     tray.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP; tray.hIcon=appIcon;
-    wcscpy_s(tray.szTip,L"PieMenu - radial menu"); Shell_NotifyIconW(NIM_ADD,&tray);
+    wcscpy_s(tray.szTip,L"lk_PieMenu"); Shell_NotifyIconW(NIM_ADD,&tray);
 }
 HICON CreateAppIcon() {
-    if(HICON embedded=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,32,32,LR_DEFAULTCOLOR)) return embedded;
-    BITMAPV5HEADER info{}; info.bV5Size=sizeof(info); info.bV5Width=32; info.bV5Height=-32; info.bV5Planes=1; info.bV5BitCount=32;
-    info.bV5Compression=BI_BITFIELDS; info.bV5RedMask=0x00ff0000; info.bV5GreenMask=0x0000ff00; info.bV5BlueMask=0x000000ff; info.bV5AlphaMask=0xff000000;
-    DWORD* pixels=nullptr; HDC dc=GetDC(nullptr); HBITMAP color=CreateDIBSection(dc,(BITMAPINFO*)&info,DIB_RGB_COLORS,(void**)&pixels,nullptr,0); ReleaseDC(nullptr,dc);
-    if(!color) return CopyIcon(LoadIconW(nullptr,IDI_APPLICATION));
-    for(int y=0;y<32;y++) for(int x=0;x<32;x++) {
-        double dx=x-15.5,dy=y-15.5,d=std::sqrt(dx*dx+dy*dy); int s=Sector(dx,dy,5);
-        pixels[y*32+x]=d>15?0:(d<5?0xff151820:((s==0||s==1)?0xff75a0ff:0xff404a60));
-        double a=std::atan2(dx,-dy)+PI/8; if(a<0)a+=2*PI;
-        if(d>=5&&d<15&&std::fmod(a,PI/4)<.055) pixels[y*32+x]=0xff151820;
-    }
-    BYTE maskBits[128]{}; HBITMAP mask=CreateBitmap(32,32,1,1,maskBits); ICONINFO ii{TRUE,0,0,mask,color}; HICON icon=CreateIconIndirect(&ii); DeleteObject(mask); DeleteObject(color); return icon;
+    if(HICON icon=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,0,0,LR_DEFAULTSIZE)) return icon;
+    return CopyIcon(LoadIconW(nullptr,IDI_APPLICATION));
 }
+
 void ScrollEditor(HWND h,int position) {
     SCROLLINFO si{sizeof(si),SIF_POS}; GetScrollInfo(h,SB_VERT,&si); int old=si.nPos;
     si.nPos=position; SetScrollInfo(h,SB_VERT,&si,TRUE); GetScrollInfo(h,SB_VERT,&si);
     ScrollWindowEx(h,0,old-si.nPos,nullptr,nullptr,nullptr,nullptr,SW_SCROLLCHILDREN|SW_INVALIDATE|SW_ERASE);
+}
+INT_PTR CALLBACK DeleteTabDialogProc(HWND dialog,UINT message,WPARAM w,LPARAM l) {
+    switch(message) {
+    case WM_INITDIALOG: {
+        HWND owner=GetWindow(dialog,GW_OWNER);
+        UINT dpi=GetDpiForWindow(dialog);
+        auto scale=[dpi](int value) { return MulDiv(value,dpi,96); };
+        SetWindowTextW(dialog,L"Remove Hotkey");
+        BOOL dark=TRUE; DwmSetWindowAttribute(dialog,20,&dark,sizeof(dark));
+        COLORREF caption=UI_ROOT,textColor=UI_TEXT;
+        DwmSetWindowAttribute(dialog,35,&caption,sizeof(caption));
+        DwmSetWindowAttribute(dialog,36,&textColor,sizeof(textColor));
+        RECT bounds{0,0,scale(366),scale(120)},parent{};
+        AdjustWindowRectExForDpi(&bounds,GetWindowLongW(dialog,GWL_STYLE),FALSE,GetWindowLongW(dialog,GWL_EXSTYLE),dpi);
+        GetWindowRect(owner,&parent);
+        int width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+        SetWindowPos(dialog,nullptr,(parent.left+parent.right-width)/2,(parent.top+parent.bottom-height)/2,
+            width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+        auto control=[&](const wchar_t* cls,const wchar_t* label,DWORD style,int x,int y,int width,int height,int id) {
+            HWND item=CreateWindowExW(0,cls,label,WS_VISIBLE|WS_CHILD|style,scale(x),scale(y),scale(width),scale(height),
+                dialog,(HMENU)(INT_PTR)id,instance,nullptr);
+            SendMessageW(item,WM_SETFONT,(WPARAM)uiFont,FALSE);
+            return item;
+        };
+        control(L"STATIC",L"Remove the tab with its Pie Menus?",SS_LEFT|SS_NOPREFIX,18,18,330,48,-1);
+        HWND cancel=control(L"BUTTON",L"Cancel",BS_OWNERDRAW|WS_TABSTOP,156,76,90,28,IDCANCEL);
+        HWND remove=control(L"BUTTON",L"Delete",BS_OWNERDRAW|WS_TABSTOP,258,76,90,28,IDYES);
+        SetWindowSubclass(cancel,SkinControl,3,0);
+        SetWindowSubclass(remove,SkinControl,3,0);
+        SendMessageW(dialog,DM_SETDEFID,IDCANCEL,0);
+        SetFocus(cancel);
+        return FALSE;
+    }
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)darkBrush;
+    case WM_CTLCOLORSTATIC:
+        SetTextColor((HDC)w,UI_TEXT); SetBkColor((HDC)w,UI_ROOT);
+        return (INT_PTR)darkBrush;
+    case WM_DRAWITEM:
+        PaintButton(*(DRAWITEMSTRUCT*)l,true);
+        return TRUE;
+    case WM_COMMAND:
+        if(LOWORD(w)==IDCANCEL||LOWORD(w)==IDYES) {
+            EndDialog(dialog,LOWORD(w));
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE:
+        EndDialog(dialog,IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+bool ConfirmDeleteTab(HWND owner) {
+    struct alignas(DWORD) Template {
+        DLGTEMPLATE dialog;
+        WORD menu=0,windowClass=0,title=0;
+    } layout{};
+    layout.dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME;
+    layout.dialog.dwExtendedStyle=WS_EX_DLGMODALFRAME;
+    layout.dialog.cx=200; layout.dialog.cy=80;
+    return DialogBoxIndirectParamW(instance,&layout.dialog,owner,DeleteTabDialogProc,0)==IDYES;
 }
 void OpenEditor() { if(held) { cancelled=true; HidePie(); } ShowWindow(mainWindow,SW_RESTORE); SetForegroundWindow(mainWindow); }
 bool CloseEditor() {
@@ -948,7 +1174,7 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         CreateEditor(); SendMessageW(autoBox,BM_SETCHECK,start?BST_CHECKED:BST_UNCHECKED,0); loading=false; InvalidateRect(h,nullptr,TRUE); return 0;
     }
     if(m==WM_SIZE) {
-        SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE}; si.nMin=0; si.nMax=MulDiv(714,(int)GetDpiForWindow(h),96)-1; si.nPage=HIWORD(l); SetScrollInfo(h,SB_VERT,&si,TRUE); return 0;
+        SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE}; si.nMin=0; si.nMax=MulDiv(714+TAB_HEIGHT,(int)GetDpiForWindow(h),96)-1; si.nPage=HIWORD(l); SetScrollInfo(h,SB_VERT,&si,TRUE); return 0;
     }
     if(m==WM_VSCROLL||m==WM_MOUSEWHEEL) {
         SCROLLINFO si{sizeof(si),SIF_ALL}; GetScrollInfo(h,SB_VERT,&si); int p=si.nPos;
@@ -977,7 +1203,7 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
             AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,3,L"Exit"); POINT p; GetCursorPos(&p); SetForegroundWindow(h);
             int result=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,h,nullptr); DestroyMenu(menu); PostMessageW(h,WM_NULL,0,0);
             if(result==1) OpenEditor();
-            if(result==2) { paused=!paused; if(held) { cancelled=true; HidePie(); } wcscpy_s(tray.szTip,paused?L"PieMenu - paused":L"PieMenu - radial menu"); tray.uFlags=NIF_TIP; Shell_NotifyIconW(NIM_MODIFY,&tray); }
+            if(result==2) { paused=!paused; if(held) { cancelled=true; HidePie(); } }
             if(result==3&&CloseEditor()) DestroyWindow(h);
         }
         return 0;
@@ -988,7 +1214,29 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
             HWND checkbox=(HWND)l;
             SendMessageW(checkbox,BM_SETCHECK,SendMessageW(checkbox,BM_GETCHECK,0,0)==BST_CHECKED?BST_UNCHECKED:BST_CHECKED,0);
         }
-        if(id==ID_PROFILES&&event==CBN_SELCHANGE) { editProfile=(int)SendMessageW(profilesBox,CB_GETCURSEL,0,0); editSector=0; LoadProfile(); }
+        if(id>=ID_MENU_TAB&&id<ID_MENU_TAB+MAX_MENUS) { SelectMenu(id-ID_MENU_TAB); }
+        else if(id==ID_MENU_PLUS&&menus.size()<MAX_MENUS) {
+            Settings next=config;
+            next.trigger=0;
+            next.profiles.clear();
+            EnsureGlobal(next);
+            menus.push_back(std::move(next));
+            SelectMenu((int)menus.size()-1);
+            dirty=true;
+            SetFocus(triggerButton);
+        }
+        else if(id>=ID_MENU_CLOSE&&id<ID_MENU_CLOSE+(int)menus.size()&&menus.size()>1) {
+            int removed=id-ID_MENU_CLOSE;
+            if(ConfirmDeleteTab(h)) {
+                if(removed==editMenu) SelectMenu(removed==0?1:removed-1);
+                menus.erase(menus.begin()+removed);
+                if(editMenu>removed) --editMenu;
+                RefreshMenuTabs();
+                SetFocus(menuTabs[editMenu]);
+                dirty=true;
+            }
+        }
+        else if(id==ID_PROFILES&&event==CBN_SELCHANGE) { editProfile=(int)SendMessageW(profilesBox,CB_GETCURSEL,0,0); editSector=0; LoadProfile(); }
         else if(id==ID_ADD) { if(config.profiles.size()>=100) return 0; Profile p; p.name=L"New Application"; config.profiles.push_back(p); editProfile=(int)config.profiles.size()-1; editSector=0; dirty=true; RefreshProfiles(); }
         else if(id==ID_REMOVE&&editProfile>=0&&!config.profiles[editProfile].global) {
             if(MessageBoxW(h,L"Delete the selected application rule?",L"PieMenu",MB_YESNO|MB_ICONQUESTION)==IDYES) { config.profiles.erase(config.profiles.begin()+editProfile); dirty=true; RefreshProfiles(); }
@@ -1009,12 +1257,12 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l) {
         else if(id==ID_AUTO) dirty=true;
         else if(id==ID_TRIGGER) { recording=true; UpdateTriggerLabel(); }
         else if(id==ID_BG) ChooseColor(config.bg); else if(id==ID_FG) ChooseColor(config.fg); else if(id==ID_ACCENT) ChooseColor(config.accent);
-        else if(id==ID_EXPORT) { ReadGeneral(); if(!Validate()) return 0; wstring path; if(PickFile(true,path)&&!Save(path)) MessageBoxW(h,L"Export failed.",L"PieMenu",MB_ICONERROR); }
+        else if(id==ID_EXPORT) { ReadGeneral(); if(!ValidateMenus()) return 0; wstring path; if(PickFile(true,path)&&!Save(path)) MessageBoxW(h,L"Export failed.",L"PieMenu",MB_ICONERROR); }
         else if(id==ID_IMPORT) {
             wstring path; if(PickFile(false,path)) {
                 if(ReadInt(path,L"General",L"Version",0,0,100)!=1) { MessageBoxW(h,L"This is not a supported PieMenu settings file.",L"PieMenu",MB_ICONERROR); return 0; }
                 if(MessageBoxW(h,L"Replace the current menus with settings from this file?",L"PieMenu",MB_YESNO|MB_ICONQUESTION)!=IDYES) return 0;
-                config=Load(path); editProfile=0; editSector=0; dirty=true; LoadGeneral(); RefreshProfiles();
+                LoadMenus(path); dirty=true; LoadMenuEditor();
             }
         }
         else if(id==IDCANCEL) CloseEditor();
@@ -1139,6 +1387,8 @@ int SelfTest() {
     check(Match(L"explorer.exe",L"Документы")==-2,"exclusion priority");
     EnsureGlobal(config);
     check(Match(L"notepad.exe",L"Untitled")==2,"global fallback");
+    config.profiles[2].excluded=true;
+    check(Match(L"notepad.exe",L"Untitled")==-2,"disabled Global suppresses the fallback");
     check(Match(L"explorer.exe",L"Documents")==-2,"exclusion beats global");
     config.profiles[0].excluded=false;
     check(Match(L"explorer.exe",L"Documents")==0,"application beats global");
@@ -1147,7 +1397,7 @@ int SelfTest() {
     config.profiles[0].name=L"Кириллица"; config.profiles[0].actions[2]={L"Тест",1,L"Ctrl+S"};
     config.trigger=0x129; check(Save(name),"save"); Settings loaded=Load(name);
     check(loaded.profiles.size()==3&&loaded.profiles[0].name==L"Кириллица"&&loaded.profiles[0].actions[2].value==L"Ctrl+S","unicode roundtrip");
-    check(loaded.profiles.back().global&&loaded.profiles.back().actions[0].value==L"Ctrl+C","global persistence");
+    check(loaded.profiles.back().global&&loaded.profiles.back().excluded&&loaded.profiles.back().actions[0].value==L"Ctrl+C","global persistence");
     check(loaded.trigger==0x129,"trigger roundtrip");
     WritePrivateProfileStringW(L"General",L"Trigger",nullptr,name);
     check(Load(name).trigger==MOUSE_BACK,"missing trigger defaults to Mouse 4");
@@ -1171,7 +1421,7 @@ int SelfTest() {
     check(TriggerName(MOUSE_BACK)==L"Mouse 4 (Back)"&&TriggerName(MOUSE_FORWARD)==L"Mouse 5 (Forward)","English mouse trigger names");
     check(EnglishDefault(L"\u041f\u0440\u043e\u0432\u043e\u0434\u043d\u0438\u043a")==L"File Explorer","translate saved default labels");
     Defaults(); editProfile=0; editSector=0;
-    mainWindow=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP|WS_VISIBLE,-32000,-32000,716,714,nullptr,nullptr,instance,nullptr);
+    mainWindow=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP|WS_VISIBLE,-32000,-32000,716,714+TAB_HEIGHT,nullptr,nullptr,instance,nullptr);
     SetWindowSubclass(mainWindow,[](HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR)->LRESULT {
         if(m==WM_COMMAND) return MainProc(h,m,w,l);
         return DefSubclassProc(h,m,w,l);
@@ -1186,6 +1436,17 @@ int SelfTest() {
     check(wcscmp(actualFace,UI_FONT_FACE)==0,"group headings use Roboto Flex");
     SelectObject(fontDc,oldFont); DeleteObject(headingFont); ReleaseDC(mainWindow,fontDc);
     check(!IsWindowVisible(labelEdit),"card name editor initially hidden");
+    for(int id:{ID_IMPORT,ID_EXPORT}) {
+        HWND button=GetDlgItem(mainWindow,id);
+        RECT bounds{}; GetClientRect(button,&bounds);
+        auto label=Text(button);
+        HDC dc=GetDC(button);
+        auto oldFont=SelectObject(dc,uiFont);
+        SIZE extent{}; GetTextExtentPoint32W(dc,label.c_str(),(int)label.size(),&extent);
+        SelectObject(dc,oldFont); ReleaseDC(button,dc);
+        check(extent.cx+MulDiv(33,GetDpiForWindow(button),96)<=bounds.right,
+            "import and export buttons fit their full labels and icons");
+    }
     bool selectAll=true,alignmentCorrect=true;
     for(HWND field:{nameEdit,exeEdit,titleEdit,valueEdit,delayEdit,radiusEdit,deadEdit,fontEdit,labelEdit}) {
         SendMessageW(field,EM_SETSEL,0,0);
@@ -1272,6 +1533,32 @@ int SelfTest() {
     SendMessageW(preview,WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(cardX,cardY));
     SetWindowTextW(labelEdit,L"Saved card"); SendMessageW(labelEdit,WM_KEYDOWN,VK_RETURN,0);
     check(!IsWindowVisible(labelEdit)&&config.profiles[editProfile].actions[0].label==L"Saved card","enter keeps card name");
+    auto answerDialog=[](UINT command) {
+        UINT_PTR timer=SetTimer(mainWindow,command,10,[](HWND owner,UINT,UINT_PTR command,DWORD) {
+            HWND dialog=GetWindow(owner,GW_ENABLEDPOPUP);
+            if(dialog&&dialog!=owner) PostMessageW(dialog,WM_COMMAND,MAKEWPARAM(command,BN_CLICKED),0);
+        });
+        if(!timer) return false;
+        bool confirmed=ConfirmDeleteTab(mainWindow);
+        KillTimer(mainWindow,timer);
+        return confirmed;
+    };
+    check(!answerDialog(IDCANCEL)&&answerDialog(IDYES),"custom tab deletion dialog supports Cancel and Delete");
+    MainProc(mainWindow,WM_COMMAND,MAKEWPARAM(ID_MENU_PLUS,BN_CLICKED),(LPARAM)addMenuButton);
+    check(menus.size()==2&&editMenu==1&&config.trigger==0&&config.profiles.size()==1
+        &&config.profiles[0].global&&config.profiles[0].actions[0].value.empty(),"plus adds an independent unassigned menu");
+    config.trigger=MOUSE_FORWARD;
+    config.profiles[0].actions[0]={L"Second menu",2,L"second"};
+    SelectMenu(0);
+    check(config.trigger==MOUSE_BACK&&FindMenu(MOUSE_BACK)==0&&FindMenu(MOUSE_FORWARD)==1
+        &&config.profiles[0].actions[0].label==L"Saved card","switching tabs preserves both menus and their activation keys");
+    SelectMenu(1);
+    check(Save(name),"save all menus while the second tab is selected");
+    LoadMenus(name);
+    check(menus.size()==2&&FindMenu(MOUSE_BACK)==0&&FindMenu(MOUSE_FORWARD)==1
+        &&MenuAt(1).profiles[0].actions[0].value==L"second"
+        &&config.profiles[0].actions[0].label==L"Saved card","multiple menu triggers and actions survive reload");
+    menus.resize(1);
     DestroyWindow(mainWindow); DeleteObject(uiFont); uiFont=nullptr; mainWindow=nullptr;
     config.profiles[0].actions[0]={L"File",3,L"C:\\example.txt"};
     config.profiles[0].actions[1]={L"App",4,L"example.exe"};
@@ -1316,13 +1603,13 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int) {
     wchar_t roaming[MAX_PATH]; if(FAILED(SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,roaming))) { CloseHandle(mutex); return 1; }
     wstring folder=wstring(roaming)+L"\\PieMenu"; CreateDirectoryW(folder.c_str(),nullptr); configPath=folder+L"\\settings.ini";
     if(GetFileAttributesW(configPath.c_str())==INVALID_FILE_ATTRIBUTES) { Defaults(); if(!Save(configPath)) { MessageBoxW(nullptr,L"Could not create the settings file.",L"PieMenu",MB_ICONERROR); CloseHandle(mutex); return 1; } }
-    else config=Load(configPath);
+    else LoadMenus(configPath);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES}; InitCommonControlsEx(&controls);
     darkBrush=CreateSolidBrush(UI_ROOT); panelBrush=CreateSolidBrush(UI_PANEL); fieldBrush=CreateSolidBrush(UI_FIELD); dropdownBrush=CreateSolidBrush(UI_DROPDOWN);
     appIcon=CreateAppIcon();
     WNDCLASSW wc{}; wc.hInstance=inst; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=appIcon; wc.lpszClassName=L"PieMenu.Settings"; wc.lpfnWndProc=MainProc; RegisterClassW(&wc);
     wc.lpszClassName=L"PieMenu.Overlay"; wc.lpfnWndProc=OverlayProc; RegisterClassW(&wc);
-    int dpi=(int)GetDpiForSystem(); RECT size{0,0,MulDiv(716,dpi,96),MulDiv(714,dpi,96)};
+    int dpi=(int)GetDpiForSystem(); RECT size{0,0,MulDiv(716,dpi,96),MulDiv(714+TAB_HEIGHT,dpi,96)};
     DWORD windowStyle=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VSCROLL|WS_CLIPCHILDREN;
     AdjustWindowRectExForDpi(&size,windowStyle,FALSE,0,dpi);
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);

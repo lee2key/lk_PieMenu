@@ -25,6 +25,12 @@ The font license is included under `licenses\RobotoFlex` in an installation.
 
 ## Keyboard and mouse triggers
 
+Use the tabs at the top of Settings to switch between activation menus. Click
+**+** to add a tab with its own items, application rules, and appearance, then
+assign its activation button. You can have up to six tabs. Each assigned button
+must be unique. The cross on a tab deletes that menu after confirmation. At least one tab stays open.
+Existing settings open in the first tab.
+
 Click **PieMenu Button** in its own settings group, then press a keyboard key or a mouse side button. Supported side buttons are **Mouse 4 (Back / XBUTTON1)** and **Mouse 5 (Forward / XBUTTON2)**. Esc cancels recording; modifier keys cannot be assigned on their own.
 
 Click **Save**, then test in another application. Holding the chosen side button opens the menu; a quick click retains its normal Back or Forward action. Recording consumes the click so it does not navigate away.
@@ -39,7 +45,7 @@ Select an application from the dropdown in the Application group. Use Add and De
 
 The editor uses a Blender-style gray theme with rounded panels, gray value fields, dark dropdowns and blue selection highlights. Parameter labels sit to the left of their fields and align to the right. Text fields are left aligned. Numeric fields center their values. The preview uses buffered drawing to avoid flashing when selection changes; clicking the selected item does not repaint it. Ctrl+A selects all text in fields, including inline card names. The settings window is titled **lk_PieMenu**. **Application** contains the selector, matching rules and hint; **Item** contains the selected card's action, value and usage hints; **PieMenu Button** contains the trigger assignment; **General** contains appearance and startup settings. The three color swatches are background, text and accent, from left to right.
 
-Rules match an executable name and/or a window title substring, without case sensitivity. When both fields are set, both must match. Title rules precede executable-only rules; equal-priority rules use list order. Disabled rules have highest priority. Add games as disabled rules manually. The **Global** profile supplies the menu whenever no application rule matches. Its eight items are configurable, and disabled application rules still suppress the menu. Existing settings and imports gain this profile automatically.
+Rules match an executable name and/or a window title substring, without case sensitivity. When both fields are set, both must match. Title rules precede executable-only rules; equal-priority rules use list order. Disabled rules have highest priority. Add games as disabled rules manually. The **Global** profile supplies the menu whenever no application rule matches. Its eight items are configurable. Disable Global to suppress the menu when no application rule matches. Existing settings and imports gain this profile automatically.
 
 Adjust delay, radius (60-400 px), cancel radius, text size and colors. Radius sets the distance from the center to each card without changing card or text size. Text size changes the card dimensions. Cards may overlap at small radii or large text sizes; increase the radius if needed. The cancel radius is limited to stay inside the card centers. Item cards show full labels without an ellipsis; long cards may overlap. The entire menu scales down if necessary to fit a monitor.
 

@@ -1,4 +1,4 @@
-#define PieMenuVersion "0.1.4"
+#define PieMenuVersion "0.1.9"
 
 [Setup]
 AppId={{4B18303A-E5DE-4FCA-A3BD-150C01072D01}
